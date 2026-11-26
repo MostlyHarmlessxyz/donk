@@ -11,6 +11,9 @@ use honk_config::node::Node;
 
 use super::DnsService;
 
+mod scoped;
+pub(crate) use scoped::{bind, prepare, resolution_changed};
+
 /// Lowercase node server host to the tags of every subscription serving it.
 pub(crate) type NodeHosts = HashMap<String, Vec<String>>;
 

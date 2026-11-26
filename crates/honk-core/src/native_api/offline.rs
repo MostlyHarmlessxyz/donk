@@ -21,7 +21,7 @@ use crate::dns::forwarder::HostsSourceSet;
 use crate::dns::policy::PolicyId;
 use crate::dns::routing::DnsRouter;
 use crate::routing::{GeoRequirements, GeoSourceSet, Router};
-use crate::subscription::{StoredBodies, parse_subscription_content_with_diagnostics};
+use crate::subscription::{StoredBodies, parse_subscription_body_with_diagnostics};
 
 /// Upper bound for one standard asset read during offline validation. A
 /// `geoip.dat` is tens of megabytes; this only guards against a runaway file.
@@ -185,7 +185,7 @@ fn capture_inner(
             .map_err(|cause| dependency_error(source, "subscription", cause))?;
         for (index, subscription) in config
             .subscriptions
-            .iter()
+            .iter_mut()
             .enumerate()
             .filter(|(_, sub)| sub.enabled)
         {
@@ -228,8 +228,21 @@ fn capture_inner(
                 )
             })?;
             let mut notices = Vec::new();
-            let nodes =
-                parse_subscription_content_with_diagnostics(subscription, contents, &mut notices);
+            let mut cached_subscription = subscription.clone();
+            if active.subscriptions.iter().any(|previous| {
+                crate::subscription::same_subscription_fetch_identity(previous, subscription)
+                    && active
+                        .nodes
+                        .iter()
+                        .any(|node| node.subscription_id == Some(previous.id))
+            }) {
+                cached_subscription.import_dns = false;
+            }
+            let nodes = parse_subscription_body_with_diagnostics(
+                &cached_subscription,
+                contents,
+                &mut notices,
+            );
             // Decoded-provider coordinates are not coordinates in the referring dae document.
             for mut notice in notices.into_iter().filter(|notice| !notice.terminal) {
                 crate::config_diagnostics::declare_diagnostics(
@@ -241,18 +254,21 @@ fn capture_inner(
                 notice.related_indices.clear();
                 diagnostics.push(notice);
             }
-            config.nodes.extend(nodes.map_err(|_| {
+            let body = nodes.map_err(|_| {
                 error(
                     declared,
                     "subscription",
                     "invalid-offline-dependency",
                     "cached subscription contains no usable configuration",
                 )
-            })?);
+            })?;
+            body.publish_dns(subscription);
+            config.nodes.extend(body.nodes);
         }
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
     crate::control::reload::rebase_subscription_nodes(active, &mut config);
+    crate::subscription::compile_imported_dns(&mut config)?;
     config.validate_assembled().map_err(|mut error| {
         error.diagnostic.source = source.clone();
         error

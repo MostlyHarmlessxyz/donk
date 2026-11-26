@@ -35,6 +35,9 @@ fn normalize_reload_metadata(current: &Config, candidate: &mut Config) {
         subscription.created_at = current.created_at;
         subscription.last_updated = current.last_updated;
         subscription.node_count = current.node_count;
+        if subscription.imported_dns == current.imported_dns {
+            subscription.accepted_dns_source = current.accepted_dns_source.clone();
+        }
     }
 }
 

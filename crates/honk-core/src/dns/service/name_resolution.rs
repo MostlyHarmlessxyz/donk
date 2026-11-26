@@ -112,7 +112,10 @@ impl PinnedNameResolver {
             addresses = self
                 .service
                 .operation()
-                .run(honk_outbound::bootstrap::resolve(&domain))
+                .run(honk_outbound::bootstrap::resolve_with(
+                    honk_outbound::bootstrap::global(),
+                    &domain,
+                ))
                 .await?
                 .map_err(|source| NameResolutionError::Bootstrap {
                     domain: domain.clone(),
@@ -130,23 +133,6 @@ impl PinnedNameResolver {
             }
         }
         Ok(addresses)
-    }
-
-    /// A node server host: through its claiming `subtag()` rule in the
-    /// captured generation, else like [`Self::resolve`].
-    pub(crate) async fn resolve_node_server(&self, host: &str) -> anyhow::Result<Vec<IpAddr>> {
-        let domain = normalize_domain(host)?;
-        let Some(upstream) = claimed_upstream(&self.forwarder, &domain) else {
-            return self.resolve(host).await;
-        };
-        let resolve = resolve_claimed(&self.service, &self.forwarder, &domain, upstream);
-        match &self.runtime {
-            Some(runtime) => {
-                let _permit = runtime.runtime().try_acquire_query()?;
-                runtime.run(std::pin::pin!(resolve)).await?
-            }
-            None => resolve.await,
-        }
     }
 
     async fn resolve_family(
@@ -194,7 +180,7 @@ impl DnsService {
 
     pub(crate) async fn resolve_name(&self, domain: &str) -> anyhow::Result<ResolvedAddr> {
         self.resolve_name_with_fallback(domain, |name| async move {
-            honk_outbound::bootstrap::resolve(&name)
+            honk_outbound::bootstrap::resolve_with(honk_outbound::bootstrap::global(), &name)
                 .await
                 .map_err(anyhow::Error::from)
         })

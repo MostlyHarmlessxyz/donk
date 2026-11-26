@@ -23,12 +23,12 @@ pub(crate) use tasks::{
 #[cfg(any(feature = "rprx", test))]
 mod vless;
 
-pub(crate) use admission::pinned_server_address;
 pub(crate) use admission::{
     CapturedDialAdmission, admit_physical_dial, admit_replacement_dial, capture_dial_admission,
     capture_dial_scope, start_scoped_dial, try_capture_dial_admission,
 };
 pub use admission::{DialPermit, DialScope};
+pub(crate) use admission::{node_host_resolver, pinned_server_address};
 #[cfg(any(feature = "rprx", test))]
 pub use vless::VlessRuntime;
 
@@ -740,6 +740,7 @@ pub enum RuntimeRegistryError {
 /// through to a newer generation.
 #[derive(Debug)]
 pub struct OutboundRuntimeRegistry {
+    node_resolver: Arc<std::sync::OnceLock<Arc<dyn crate::bootstrap::NodeHostResolver>>>,
     generation: u64,
     nodes: HashMap<uuid::Uuid, Arc<NodeRuntime>>,
     terminal: AtomicBool,
@@ -768,6 +769,29 @@ pub struct OutboundRuntimeRegistry {
 pub type SharedRuntimeRegistry = Arc<parking_lot::RwLock<Arc<OutboundRuntimeRegistry>>>;
 
 impl OutboundRuntimeRegistry {
+    /// Bind this generation's resolver before admitting physical node dials.
+    pub fn bind_node_resolver(&self, resolver: Arc<dyn crate::bootstrap::NodeHostResolver>) {
+        assert!(
+            self.node_resolver.set(resolver).is_ok(),
+            "node resolver already bound"
+        );
+    }
+
+    /// Resolve a node endpoint without entering the business-target resolver.
+    pub async fn resolve_node_host(
+        &self,
+        node: uuid::Uuid,
+        host: &str,
+    ) -> std::io::Result<Vec<std::net::IpAddr>> {
+        if let Some(lookup) = self
+            .node_resolver
+            .get()
+            .and_then(|resolver| resolver.lookup_node(node, host))
+        {
+            return lookup.await;
+        }
+        crate::bootstrap::resolve_with(crate::bootstrap::global(), host).await
+    }
     /// Build and validate a registry from the generation's node set.
     pub fn build(nodes: &[Node]) -> Result<Self, RuntimeRegistryError> {
         Self::build_reusing(
@@ -826,6 +850,7 @@ impl OutboundRuntimeRegistry {
             vless_carriers,
             previous.is_some_and(Self::owns_tasks),
             previous,
+            &HashSet::new(),
         )
     }
 
@@ -848,8 +873,10 @@ impl OutboundRuntimeRegistry {
             Arc::clone(&self.vless_carrier_semaphore),
             self.owns_tasks(),
             None,
+            &HashSet::new(),
         )?;
         fork.dial_semaphore = Arc::clone(&self.dial_semaphore);
+        fork.node_resolver = Arc::clone(&self.node_resolver);
         Ok(fork)
     }
 
@@ -863,6 +890,27 @@ impl OutboundRuntimeRegistry {
         startup_vless_carrier_ceiling: usize,
         own_tasks: bool,
         previous: Option<&Self>,
+    ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
+        Self::build_reusing_with_dns_changes(
+            nodes,
+            max_concurrent_dials,
+            startup_dial_ceiling,
+            startup_vless_carrier_ceiling,
+            own_tasks,
+            previous,
+            &HashSet::new(),
+        )
+    }
+
+    /// Replace session runtimes whose endpoint resolution changed, keeping process budgets shared.
+    pub fn build_reusing_with_dns_changes(
+        nodes: &[Node],
+        max_concurrent_dials: usize,
+        startup_dial_ceiling: usize,
+        startup_vless_carrier_ceiling: usize,
+        own_tasks: bool,
+        previous: Option<&Self>,
+        changed: &HashSet<uuid::Uuid>,
     ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
         let (dial_ceiling_semaphore, dial_ceiling_limit) = match previous {
             Some(previous) => (
@@ -890,9 +938,11 @@ impl OutboundRuntimeRegistry {
             vless_carrier_semaphore,
             own_tasks,
             previous,
+            changed,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_reusing_with_admission(
         nodes: &[Node],
         max_concurrent_dials: usize,
@@ -901,6 +951,7 @@ impl OutboundRuntimeRegistry {
         #[cfg(any(feature = "rprx", test))] vless_carrier_semaphore: Arc<tokio::sync::Semaphore>,
         own_tasks: bool,
         previous: Option<&Self>,
+        changed: &HashSet<uuid::Uuid>,
     ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
         honk_config::node::validate_node_collection(nodes)
             .map_err(RuntimeRegistryError::Admission)?;
@@ -924,7 +975,10 @@ impl OutboundRuntimeRegistry {
                 })?;
             }
             let reused_runtime = previous.and_then(|previous| {
-                if previous.is_shutdown() || previous.owns_tasks() != own_tasks {
+                if changed.contains(&node.id)
+                    || previous.is_shutdown()
+                    || previous.owns_tasks() != own_tasks
+                {
                     return None;
                 }
                 let runtime = previous.get(&node.id)?;
@@ -956,6 +1010,7 @@ impl OutboundRuntimeRegistry {
         }
         Ok((
             Self {
+                node_resolver: Arc::new(std::sync::OnceLock::new()),
                 generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
                 nodes: map,
                 terminal: AtomicBool::new(false),

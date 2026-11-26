@@ -1,4 +1,5 @@
 use super::*;
+use crate::subscription::parse_subscription_content_with_diagnostics;
 use std::collections::HashMap;
 
 fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
@@ -15,6 +16,41 @@ fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
         &mut Vec::new(),
     )
     .unwrap()
+}
+
+#[test]
+fn imported_dns_reload_uses_live_source_instead_of_unpublished_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut loaded = fixture(
+        temp.path(),
+        "subscription {\n provider: 'https://example.invalid/sub' {\n import_dns: true\n }\n}\n",
+    );
+    let subscription = loaded.config.subscriptions[0].clone();
+    let body = crate::subscription::parse_subscription_body_with_diagnostics(
+        &subscription,
+        "proxies:\n - {name: live, type: socks5, server: node.example, port: 1080}\ndns:\n nameserver: 192.0.2.1\n",
+        &mut Vec::new(),
+    ).unwrap();
+    let mut active = loaded.config.clone();
+    body.publish_dns(&mut active.subscriptions[0]);
+    active.nodes = body.nodes;
+    let _cache = cache_body(
+        Path::new(&active.global.data_dir),
+        &subscription,
+        "proxies:\n - {name: cached, type: socks5, server: node.example, port: 1080}\ndns:\n nameserver: {invalid: true}\n",
+    );
+    loaded.config.subscriptions[0].id = uuid::Uuid::new_v4();
+    let admitted = admit(loaded, &active).unwrap();
+    assert!(admitted.config.nodes.iter().any(|node| node.name == "live"));
+    assert_eq!(
+        admitted.config.subscriptions[0]
+            .imported_dns
+            .as_ref()
+            .unwrap()
+            .nameservers[0]
+            .address,
+        "192.0.2.1"
+    );
 }
 
 fn admit(loaded: LoadedConfig, active: &Config) -> Result<ValidatedConfig, DetailedConfigError> {

@@ -107,6 +107,7 @@ async fn xhttp_physical_warm_retention_maintenance_and_shutdown() {
         Arc::new(tokio::sync::Semaphore::new(4)),
         false,
         None,
+        &HashSet::new(),
     )
     .unwrap();
     let runtime = registry.get(&node.id).unwrap();
@@ -449,6 +450,7 @@ async fn cancelled_speculative_udp_tls_establishment_releases_socket_and_carrier
             carriers.clone(),
             false,
             None,
+            &HashSet::new(),
         )
         .unwrap();
         let runtime = registry.get(&node.id).unwrap();
@@ -526,6 +528,7 @@ async fn exhausted_xhttp_admission_preserves_capacity_and_cancellation_feedback(
             Arc::new(tokio::sync::Semaphore::new(4)),
             false,
             None,
+            &HashSet::new(),
         )
         .unwrap();
         let runtime = registry.get(&node.id).unwrap();
@@ -772,6 +775,7 @@ async fn one_dial_credit_opens_two_limit_one_carriers_without_retaining_setup_ad
             Arc::new(tokio::sync::Semaphore::new(4)),
             false,
             None,
+            &HashSet::new(),
         )
         .unwrap();
         let runtime = registry.get(&node.id).unwrap();

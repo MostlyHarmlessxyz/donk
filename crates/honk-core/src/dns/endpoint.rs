@@ -30,6 +30,9 @@ pub struct DnsEndpoint {
     bootstrap_resolver: Option<honk_outbound::bootstrap::BootstrapResolver>,
     resolved_addr: Option<SocketAddr>,
     strategy: DnsStrategy,
+    pub(crate) imported_bootstrap: std::sync::Arc<
+        std::sync::OnceLock<std::sync::Arc<dyn honk_outbound::bootstrap::NodeHostResolver>>,
+    >,
 }
 
 impl DnsEndpoint {
@@ -89,6 +92,7 @@ impl DnsEndpoint {
             bootstrap_resolver,
             resolved_addr: None,
             strategy,
+            imported_bootstrap: Default::default(),
         })
     }
     pub(crate) fn with_resolved_addr(mut self, address: SocketAddr) -> Self {
@@ -118,8 +122,13 @@ impl DnsEndpoint {
         }
         let ips = if let Ok(ip) = self.host.parse::<IpAddr>() {
             vec![ip]
+        } else if let Some(bootstrap) = self.imported_bootstrap.get() {
+            let lookup = bootstrap
+                .lookup(&self.host)
+                .ok_or_else(|| anyhow::anyhow!("unclaimed DNS bootstrap endpoint"))?;
+            tokio::time::timeout_at(deadline, lookup).await??
         } else {
-            let ips = honk_outbound::bootstrap::resolve_with_admission(
+            let ips = honk_outbound::bootstrap::resolve_upstream_with_admission(
                 self.bootstrap_resolver,
                 &self.host,
                 deadline,

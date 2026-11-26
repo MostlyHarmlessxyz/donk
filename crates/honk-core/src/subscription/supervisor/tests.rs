@@ -438,7 +438,10 @@ fn shutdown_joins_queued_blocking_persistence() {
             }
             FetchCompletion {
                 authorized: fetched,
-                result: Some(Ok((Vec::new(), SubscriptionUserinfo::default()))),
+                result: Some(Ok((
+                    super::super::SubscriptionContent::default(),
+                    SubscriptionUserinfo::default(),
+                ))),
                 diagnostics,
             }
         });
@@ -756,12 +759,12 @@ async fn deferred_provider_survives_same_revision_reconcile_until_replaced() {
         panic!("expected replacement publication");
     };
     assert_eq!(revision, 2);
-    assert_eq!(nodes[0].name, "replacement");
+    assert_eq!(nodes.nodes[0].name, "replacement");
     assert!(handle.deferred_subscriptions().await.unwrap().is_empty());
     result
         .send(SubscriptionMergeReply {
             outcome: ReloadOutcome::Committed { generation: 2 },
-            node_count: nodes.len(),
+            node_count: nodes.nodes.len(),
             authorized: vec![provider.clone()],
             rejection: None,
         })

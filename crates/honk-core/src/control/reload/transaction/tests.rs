@@ -1,5 +1,49 @@
 use super::*;
 
+#[test]
+fn subscription_rebase_uses_dns_accepted_with_live_nodes() {
+    let mut live = subscription(1, "provider", None);
+    live.accepted_dns_source = Some(Arc::new(
+        serde_yaml::from_str("nameserver: 192.0.2.1").unwrap(),
+    ));
+    let current = Config {
+        subscriptions: vec![live],
+        nodes: vec![subscription_node("live", 1)],
+        ..Default::default()
+    };
+    let mut incoming = subscription(2, "provider", None);
+    incoming.import_dns = true;
+    incoming.accepted_dns_source = Some(Arc::new(
+        serde_yaml::from_str("nameserver: 192.0.2.2").unwrap(),
+    ));
+    let mut candidate = Config {
+        subscriptions: vec![incoming],
+        nodes: vec![subscription_node("cached", 2)],
+        ..Default::default()
+    };
+    rebase_subscription_nodes(&current, &mut candidate);
+    crate::subscription::compile_imported_dns(&mut candidate).unwrap();
+    assert_eq!(candidate.nodes[0].name, "live");
+    assert_eq!(
+        candidate.subscriptions[0]
+            .imported_dns
+            .as_ref()
+            .unwrap()
+            .nameservers[0]
+            .address,
+        "192.0.2.1"
+    );
+    candidate.subscriptions[0].import_dns = false;
+    crate::subscription::compile_imported_dns(&mut candidate).unwrap();
+    assert!(candidate.subscriptions[0].imported_dns.is_none());
+    assert!(candidate.subscriptions[0].accepted_dns_source.is_some());
+    candidate.subscriptions[0].import_dns = true;
+    candidate.subscriptions[0].accepted_dns_source = Some(Arc::new(
+        serde_yaml::from_str("nameserver: {invalid: true}").unwrap(),
+    ));
+    assert!(crate::subscription::compile_imported_dns(&mut candidate).is_err());
+}
+
 fn subscription(id: u128, name: &str, ua: Option<&str>) -> honk_config::subscription::Subscription {
     honk_config::subscription::Subscription {
         id: uuid::Uuid::from_u128(id),

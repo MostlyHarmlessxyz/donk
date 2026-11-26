@@ -47,7 +47,11 @@ impl RuntimeTransport for FamilyPool {
     async fn close(&self) {}
 }
 
-fn publish_dns(state: &NativeState, pool: Arc<FamilyPool>, dns: &honk_config::dns::DnsConfig) {
+async fn publish_dns(
+    state: &NativeState,
+    pool: Arc<FamilyPool>,
+    dns: &honk_config::dns::DnsConfig,
+) {
     let forwarder = Arc::new(DnsForwarder::new(
         pool.clone(),
         Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
@@ -65,6 +69,24 @@ fn publish_dns(state: &NativeState, pool: Arc<FamilyPool>, dns: &honk_config::dn
         outbound_runtime: None,
         transport: pool,
     }));
+    struct TestNodeResolver(crate::dns::DnsService);
+    impl honk_outbound::bootstrap::NodeHostResolver for TestNodeResolver {
+        fn lookup(&self, host: &str) -> Option<honk_outbound::bootstrap::NodeHostLookup> {
+            let (dns, host) = (self.0.clone(), host.to_owned());
+            Some(Box::pin(async move {
+                dns.pin_name_resolution()
+                    .map_err(std::io::Error::other)?
+                    .resolve(&host)
+                    .await
+                    .map_err(std::io::Error::other)
+            }))
+        }
+    }
+    let registry =
+        honk_outbound::runtime::OutboundRuntimeRegistry::build(&state.config.read().await.nodes)
+            .unwrap();
+    registry.bind_node_resolver(Arc::new(TestNodeResolver(state.dns.clone())));
+    *state.runtime_registry.write() = Arc::new(registry);
 }
 
 async fn family_preparation(refusal: bool, response_code: u8) {
@@ -87,7 +109,8 @@ async fn family_preparation(refusal: bool, response_code: u8) {
         &state,
         pool.clone(),
         &honk_config::dns::DnsConfig::default(),
-    );
+    )
+    .await;
     let (stop, receiver) = watch::channel(false);
     let worker = state.observation.probes.start(Arc::clone(&state), receiver);
     let input = request(
@@ -201,7 +224,7 @@ async fn asis_dns_routing_falls_back_to_bootstrap_for_probe_targets() {
         response_code: 0,
         ipv6_queries: AtomicUsize::new(0),
     });
-    publish_dns(&state, pool.clone(), &dns);
+    publish_dns(&state, pool.clone(), &dns).await;
     let (stop, receiver) = watch::channel(false);
     let worker = state.observation.probes.start(Arc::clone(&state), receiver);
     let input = request(
@@ -228,5 +251,92 @@ async fn asis_dns_routing_falls_back_to_bootstrap_for_probe_targets() {
     stop.send(true).unwrap();
     worker.await.unwrap();
     assert_eq!(pool.ipv6_queries.load(Ordering::SeqCst), 0);
+    state.dns.provider().unwrap().shutdown().await;
+}
+
+#[tokio::test]
+async fn same_hostname_nodes_keep_distinct_addresses_during_native_probe_preparation() {
+    struct Resolver {
+        addresses: HashMap<uuid::Uuid, IpAddr>,
+        calls: Arc<parking_lot::Mutex<Vec<uuid::Uuid>>>,
+    }
+    impl honk_outbound::bootstrap::NodeHostResolver for Resolver {
+        fn lookup(&self, _: &str) -> Option<honk_outbound::bootstrap::NodeHostLookup> {
+            None
+        }
+        fn lookup_node(
+            &self,
+            node: uuid::Uuid,
+            host: &str,
+        ) -> Option<honk_outbound::bootstrap::NodeHostLookup> {
+            assert_eq!(host, "shared.node.test");
+            self.calls.lock().push(node);
+            let address = self.addresses[&node];
+            Some(Box::pin(async move { Ok(vec![address]) }))
+        }
+    }
+    let first = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let port = first.local_addr().unwrap().port();
+    let second = tokio::net::TcpListener::bind(format!("127.0.0.3:{port}"))
+        .await
+        .unwrap();
+    let nodes = ["first", "second"].map(|name| {
+        Node::from_share_link(&format!("socks5://{name}:password@shared.node.test:{port}")).unwrap()
+    });
+    let registry = OutboundRuntimeRegistry::build(&nodes).unwrap();
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    registry.bind_node_resolver(Arc::new(Resolver {
+        addresses: [
+            (nodes[0].id, first.local_addr().unwrap().ip()),
+            (nodes[1].id, second.local_addr().unwrap().ip()),
+        ]
+        .into(),
+        calls: Arc::clone(&calls),
+    }));
+    let mut config = Config::default();
+    config.nodes.extend(nodes.clone());
+    config.groups.push(
+        serde_json::from_value(
+            json!({"name":"root","nodes":nodes.iter().map(|node| node.id).collect::<Vec<_>>()}),
+        )
+        .unwrap(),
+    );
+    let state = state(config).await;
+    *state.runtime_registry.write() = Arc::new(registry);
+    let identity = state.observation.core.catalog.snapshot();
+    let input = request(
+        json!({"type":"group","group_id":identity.groups["root"]}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let (stop, receiver) = watch::channel(false);
+    let worker = state.observation.probes.start(Arc::clone(&state), receiver);
+    let accepted = body(
+        create(
+            &state,
+            http_request(&input, "scoped-nodes"),
+            &RequestId("scoped-nodes".into()),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let result = terminal(&state, accepted["operation_id"].as_str().unwrap()).await;
+    assert_eq!(result["result"]["results"].as_array().unwrap().len(), 2);
+    for row in result["result"]["results"].as_array().unwrap() {
+        assert_eq!(row["state"], "healthy", "{result}");
+    }
+    for listener in [first, second] {
+        tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let calls = calls.lock().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(nodes.iter().all(|node| calls.contains(&node.id)));
+    stop.send(true).unwrap();
+    worker.await.unwrap();
     state.dns.provider().unwrap().shutdown().await;
 }

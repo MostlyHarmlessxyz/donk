@@ -572,7 +572,7 @@ async fn group_http_probe_measures_loopback_node_and_custom_check_port() {
     let hosts = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
         hosts.path(),
-        "relay.example 127.0.0.1\nauthority.example 1.1.1.1\n",
+        "relay.example relay-target.example\nrelay-target.example 127.0.0.1\nauthority.example 1.1.1.1\n",
     )
     .unwrap();
     config.dns.hosts = vec![hosts.path().to_string_lossy().into_owned()];

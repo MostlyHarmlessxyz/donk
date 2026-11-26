@@ -416,6 +416,7 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
         candidates,
     } = plan;
     let mut resolved = HashMap::new();
+    let mut node_resolved = HashMap::new();
     let mut attempts = Vec::with_capacity(candidates.len());
     let mut skipped = Vec::new();
     for candidate in candidates {
@@ -430,13 +431,25 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
                 json!({"check":"port"}),
             ));
         }
-        let ips = resolve(
-            &context.dns,
-            &mut resolved,
-            host,
-            "Resolving the probe destination was refused locally",
-        )
-        .await?;
+        let ips = if context.spec.kind == Kind::TcpConnect {
+            resolve_node(
+                &context.registry,
+                &mut node_resolved,
+                candidate.node.id,
+                host,
+            )
+            .await?
+            .to_vec()
+        } else {
+            resolve(
+                &context.dns,
+                &mut resolved,
+                host,
+                "Resolving the probe destination was refused locally",
+            )
+            .await?
+            .to_vec()
+        };
         let addr = ips
             .iter()
             .copied()
@@ -445,11 +458,11 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
         let needs_server = context.spec.kind != Kind::TcpConnect
             && candidate.node.protocol() != honk_config::types::NodeProtocol::Direct;
         let server = if needs_server {
-            let ips = resolve(
-                &context.dns,
-                &mut resolved,
+            let ips = resolve_node(
+                &context.registry,
+                &mut node_resolved,
+                candidate.node.id,
                 candidate.node.host(),
-                "Resolving the probed node's server was refused locally",
             )
             .await?;
             ips.first().copied()
@@ -496,7 +509,7 @@ async fn resolve<'a>(
         let addresses = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             vec![ip]
         } else {
-            match dns.resolve_node_server(host).await {
+            match dns.resolve(host).await {
                 Ok(addresses) => addresses,
                 Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
                     return Err(unsupported(refused, json!({"check":"resolution"})));
@@ -516,4 +529,31 @@ async fn resolve<'a>(
         resolved.insert(host.to_owned(), unique);
     }
     Ok(&resolved[host])
+}
+
+async fn resolve_node<'a>(
+    registry: &OutboundRuntimeRegistry,
+    resolved: &'a mut HashMap<(uuid::Uuid, String), Vec<IpAddr>>,
+    node: uuid::Uuid,
+    host: &str,
+) -> Result<&'a [IpAddr], ApiError> {
+    let key = (node, host.to_owned());
+    if !resolved.contains_key(&key) {
+        let addresses = match registry.resolve_node_host(node, host).await {
+            Ok(addresses) => addresses.into_iter().map(|ip| ip.to_canonical()).collect(),
+            Err(error) => {
+                let error = anyhow::Error::new(error);
+                if honk_outbound::proxy::is_packet_rejection(&error) {
+                    return Err(unsupported(
+                        "Resolving the probed node's server was refused locally",
+                        json!({"check":"resolution"}),
+                    ));
+                }
+                tracing::debug!(host, error = %format_args!("{error:#}"), "probe node resolution failed");
+                Vec::new()
+            }
+        };
+        resolved.insert(key.clone(), addresses);
+    }
+    Ok(&resolved[&key])
 }

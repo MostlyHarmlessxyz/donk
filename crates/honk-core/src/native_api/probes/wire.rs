@@ -294,13 +294,16 @@ async fn attempt_wire(
     let result = if let Some(server) = attempt.server {
         runtime
             .scope_tasks(
-                plan.registry
-                    .scope_pinned_dials(candidate.node.host(), server, operation),
+                plan.registry.scope_node_dials(
+                    runtime.node.id,
+                    plan.registry
+                        .scope_pinned_dials(candidate.node.host(), server, operation),
+                ),
             )
             .await
     } else {
         runtime
-            .scope_tasks(plan.registry.scope_dials(operation))
+            .scope_tasks(plan.registry.scope_node_dials(runtime.node.id, operation))
             .await
     };
     let mut outcome = AttemptOutcome::completed(result, deadline, &cancel);

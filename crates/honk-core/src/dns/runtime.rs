@@ -195,7 +195,7 @@ impl DnsRuntime {
         self.parts.forwarder.cache()
     }
 
-    fn acquire(runtime: &Arc<Self>) -> RuntimeLease {
+    pub(crate) fn acquire(runtime: &Arc<Self>) -> RuntimeLease {
         runtime.leases.fetch_add(1, Ordering::AcqRel);
         RuntimeLease {
             runtime: Arc::clone(runtime),

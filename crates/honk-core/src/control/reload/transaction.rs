@@ -46,6 +46,8 @@ pub(crate) fn rebase_subscription_nodes(
                 .iter()
                 .filter(|node| node.subscription_id == Some(previous.id));
             if current_nodes.clone().next().is_some() {
+                subscription.accepted_dns_source = previous.accepted_dns_source.clone();
+                subscription.imported_dns = previous.imported_dns.clone();
                 retained_providers.insert(previous.id);
                 static_nodes.extend(current_nodes.cloned());
                 continue;
@@ -138,6 +140,7 @@ impl ControlPlane {
         let current_guard = self.config.read().await;
         let current = Arc::clone(&current_guard);
         let retained_providers = rebase_subscription_nodes(&current, &mut new_config);
+        crate::subscription::compile_imported_dns(&mut new_config)?;
         drop(current_guard);
         // The previous subnet only lets ECS log a change rather than every re-resolution.
         new_config.dns.resolved_client_subnet = current.dns.resolved_client_subnet;
@@ -459,14 +462,18 @@ impl ControlPlane {
         let dial_limit = self
             .resource_budget
             .clamp_dials(new_config.global.max_concurrent_dials);
+        let node_dns_changed =
+            crate::dns::node_host::resolution_changed(&current_config, &new_config);
+        let previous_registry = self.runtime_registry.read().clone();
         let (new_runtime_registry, reused_runtime_ids) =
-            match honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
+            match honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing_with_dns_changes(
                 &new_config.nodes,
                 dial_limit,
                 self.resource_budget.transient_dials,
                 self.resource_budget.vless_carriers,
                 new_config.experimental.native_api.enabled,
-                Some(&self.runtime_registry.read()),
+                Some(previous_registry.as_ref()),
+                &node_dns_changed,
             ) {
                 Ok((registry, reused)) => (Arc::new(registry), reused),
                 Err(e) => {
@@ -553,14 +560,28 @@ impl ControlPlane {
             generation.get(),
             Arc::clone(&pinned_router),
         ));
+        let scoped_dns = match crate::dns::node_host::prepare(
+            &new_config,
+            Arc::clone(&new_upstream_pool),
+            new_dns_forwarder.routing_snapshot(),
+            &self.dns_socket_budget,
+        ) {
+            Ok(dns) => dns,
+            Err(error) => {
+                warn!(%error, "Failed to prepare subscription DNS");
+                self.stop_reload_rejection_if_healthy(drain);
+                return Ok(ReloadOutcome::Rejected);
+            }
+        };
         let new_runtime =
             crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
                 generation,
                 forwarder: Arc::clone(&new_dns_forwarder),
                 routing_projection: Arc::clone(&projection_snapshot),
                 outbound_runtime: Some(Arc::clone(&new_runtime_registry)),
-                transport: new_upstream_pool,
+                transport: scoped_dns.clone(),
             });
+        crate::dns::node_host::bind(&new_runtime_registry, &new_runtime, scoped_dns);
         #[cfg(feature = "native-api")]
         if let Some(identity) = &prepared_catalog {
             new_runtime.bind_flow_catalog(Arc::clone(identity));

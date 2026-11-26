@@ -50,6 +50,55 @@ const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
 /// How long a whole subscription fetch, its redirects included, may take.
 const SUBSCRIPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// One accepted body, kept together through cache restoration and publication.
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionContent {
+    pub nodes: Vec<Node>,
+    pub accepted_dns_source: Option<std::sync::Arc<serde_yaml::Value>>,
+    pub imported_dns: Option<std::sync::Arc<honk_config::subscription::dns::SubscriptionDns>>,
+}
+
+impl From<Vec<Node>> for SubscriptionContent {
+    fn from(nodes: Vec<Node>) -> Self {
+        Self {
+            nodes,
+            ..Self::default()
+        }
+    }
+}
+
+impl SubscriptionContent {
+    pub(crate) fn publish_dns(&self, subscription: &mut Subscription) {
+        subscription.accepted_dns_source = self.accepted_dns_source.clone();
+        subscription.imported_dns = self.imported_dns.clone();
+    }
+}
+
+pub(crate) fn compile_imported_dns(
+    config: &mut honk_config::Config,
+) -> Result<(), DetailedConfigError> {
+    for subscription in &mut config.subscriptions {
+        subscription.imported_dns = if subscription.enabled && subscription.import_dns {
+            subscription
+                .accepted_dns_source
+                .as_deref()
+                .map(honk_config::subscription::dns::SubscriptionDns::parse)
+                .transpose()
+                .map_err(|mut error| {
+                    if let Some(source) = &subscription.source {
+                        error.diagnostic.source = source.0.clone();
+                    }
+                    error
+                })?
+                .flatten()
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
+    }
+    Ok(())
+}
+
 /// One source entry retained only until the common admission pass consumes it.
 #[derive(Debug)]
 struct IndexedOutcome {
@@ -558,16 +607,16 @@ impl SubscriptionManager {
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> anyhow::Result<Vec<Node>> {
         let start = diagnostics.len();
-        let (nodes, content, _) = self.fetch_content(sub, diagnostics).await?;
+        let (body, content, _) = self.fetch_content(sub, diagnostics).await?;
         Self::persist_content(sub, store, content, diagnostics, start).await;
-        Ok(nodes)
+        Ok(body.nodes)
     }
 
-    async fn fetch_content(
+    pub(crate) async fn fetch_content(
         &self,
         sub: &Subscription,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-    ) -> anyhow::Result<(Vec<Node>, String, SubscriptionUserinfo)> {
+    ) -> anyhow::Result<(SubscriptionContent, String, SubscriptionUserinfo)> {
         let (body, userinfo) = if route::direct(sub) {
             match &self.http {
                 SubscriptionHttp::Shared(client) => fetch_body(client, sub).await?,
@@ -593,7 +642,7 @@ impl SubscriptionManager {
             }),
             diagnostics,
         )?;
-        let nodes = parse_subscription_content_with_diagnostics(sub, &content, diagnostics)?;
+        let nodes = parse_subscription_body_with_diagnostics(sub, &content, diagnostics)?;
         Ok((nodes, content, userinfo))
     }
 
@@ -636,6 +685,15 @@ pub fn parse_subscription_content_with_diagnostics(
     content: &str,
     diagnostics: &mut Vec<DetailedDiagnostic>,
 ) -> Result<Vec<Node>, DetailedConfigError> {
+    parse_subscription_body_with_diagnostics(sub, content, diagnostics).map(|body| body.nodes)
+}
+
+/// Parse nodes and their accompanying DNS from the same body.
+pub fn parse_subscription_body_with_diagnostics(
+    sub: &Subscription,
+    content: &str,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<SubscriptionContent, DetailedConfigError> {
     let source = DiagnosticSources::new(None).root();
     let result = parse_subscription_content_attempt(sub, content, &source, diagnostics);
     finish_attempt(result, diagnostics)
@@ -646,7 +704,7 @@ fn parse_subscription_content_attempt(
     content: &str,
     source: &honk_config::diagnostic::SourceRef,
     diagnostics: &mut Vec<DetailedDiagnostic>,
-) -> Result<Vec<Node>, DetailedConfigError> {
+) -> Result<SubscriptionContent, DetailedConfigError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let decoded = if matches!(
         sub.sub_type,
@@ -683,7 +741,34 @@ fn parse_subscription_content_attempt(
         owner.finish_diagnostics();
         return Err(subscription_error(source, "invalid-subscription-body"));
     }
-    owner.finish()
+    let nodes = owner.finish()?;
+    let accepted_dns_source = parse_structured_value(content).ok().and_then(|value| {
+        let root = value.as_mapping()?;
+        root.get("proxies")?.as_sequence()?;
+        root.get("dns")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .map(std::sync::Arc::new)
+    });
+    let imported_dns = if sub.import_dns {
+        accepted_dns_source
+            .as_deref()
+            .map(honk_config::subscription::dns::SubscriptionDns::parse)
+            .transpose()
+            .map_err(|mut error| {
+                error.diagnostic.source = source.clone();
+                error
+            })?
+            .flatten()
+            .map(std::sync::Arc::new)
+    } else {
+        None
+    };
+    Ok(SubscriptionContent {
+        nodes,
+        accepted_dns_source,
+        imported_dns,
+    })
 }
 
 fn subscription_error(
