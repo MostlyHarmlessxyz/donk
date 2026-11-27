@@ -1,7 +1,7 @@
 //! The node-endpoint subset of a subscription's Clash DNS configuration.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 
 use serde_yaml::{Mapping, Value};
 
@@ -12,12 +12,27 @@ use crate::types::DnsProtocol;
 
 pub const MAX_SERVERS_PER_LIST: usize = 8;
 pub const MAX_POLICIES: usize = 512;
+pub const MAX_HOSTS: usize = 512;
+pub const MAX_HOST_ALIAS_DEPTH: usize = 8;
 pub const MAX_UNIQUE_UPSTREAMS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscriptionHostTarget {
+    Addresses(Vec<IpAddr>),
+    Alias(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionDnsHost {
+    pub pattern: String,
+    pub target: SubscriptionHostTarget,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionDns {
     pub nameservers: Vec<DnsUpstream>,
     pub policies: Vec<SubscriptionDnsPolicy>,
+    pub hosts: Vec<SubscriptionDnsHost>,
     pub default_nameservers: Vec<DnsUpstream>,
     pub ipv6: Option<bool>,
 }
@@ -60,15 +75,25 @@ impl SubscriptionDns {
             .filter(|v| !v.is_null())
             .map(|v| v.as_bool().ok_or_else(|| invalid(&base, "ipv6")))
             .transpose()?;
+        let use_hosts = root
+            .get("use-hosts")
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_bool().ok_or_else(|| invalid(&base, "use-hosts")))
+            .transpose()?
+            .unwrap_or(true);
         if root
             .get("respect-rules")
             .is_some_and(|v| v != &Value::Bool(false) && !v.is_null())
         {
             return Err(unsupported(&base, "respect-rules"));
         }
-        let proxy = servers(&base, root, "proxy-server-nameserver")?;
+        let mut proxy = servers(&base, root, "proxy-server-nameserver")?;
+        let had_proxy = !proxy.is_empty();
+        if let Some(listen) = parse_listen_endpoint(root) {
+            proxy.retain(|upstream| !is_self_listen_upstream(upstream, listen));
+        }
         let proxy_policy = policies(&base, root, "proxy-server-nameserver-policy")?;
-        if proxy.is_empty() && !proxy_policy.is_empty() {
+        if !had_proxy && !proxy_policy.is_empty() {
             return Err(invalid(&base, "proxy-server-nameserver-policy"));
         }
         let (mut nameservers, mut policies, policy_key) = if proxy.is_empty() {
@@ -77,13 +102,26 @@ impl SubscriptionDns {
                     return Err(unsupported(&base, key));
                 }
             }
-            (
-                servers(&base, root, "nameserver")?,
-                policies(&base, root, "nameserver-policy")?,
-                "nameserver-policy",
-            )
+            if proxy_policy.is_empty() {
+                (
+                    servers(&base, root, "nameserver")?,
+                    policies(&base, root, "nameserver-policy")?,
+                    "nameserver-policy",
+                )
+            } else {
+                (
+                    servers(&base, root, "nameserver")?,
+                    proxy_policy,
+                    "proxy-server-nameserver-policy",
+                )
+            }
         } else {
             (proxy, proxy_policy, "proxy-server-nameserver-policy")
+        };
+        let hosts = if use_hosts {
+            hosts(&base, root)?
+        } else {
+            Vec::new()
         };
         let mut default_nameservers = servers(&base, root, "default-nameserver")?;
         if root.contains_key("default-nameserver") && default_nameservers.is_empty() {
@@ -98,12 +136,13 @@ impl SubscriptionDns {
         dedup_servers(&mut default_nameservers);
 
         canonicalize_branch(&base, policy_key, &mut nameservers, &mut policies)?;
-        if nameservers.is_empty() && policies.is_empty() {
+        if nameservers.is_empty() && policies.is_empty() && hosts.is_empty() {
             return Ok(None);
         }
         Ok(Some(Self {
             nameservers,
             policies,
+            hosts,
             default_nameservers,
             ipv6,
         }))
@@ -123,6 +162,31 @@ impl SubscriptionDns {
             }
         }
         out
+    }
+
+    /// Resolve a node server host against imported Clash `hosts`, following bounded aliases.
+    pub fn resolve_host(&self, host: &str) -> Option<SubscriptionHostTarget> {
+        let mut current = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut visited = HashSet::new();
+        let mut saw_alias = false;
+        for _ in 0..=MAX_HOST_ALIAS_DEPTH {
+            if !visited.insert(current.clone()) {
+                return None;
+            }
+            match select_host_target(&self.hosts, &current) {
+                Some(SubscriptionHostTarget::Addresses(addrs)) => {
+                    return Some(SubscriptionHostTarget::Addresses(addrs.clone()));
+                }
+                Some(SubscriptionHostTarget::Alias(target)) => {
+                    saw_alias = true;
+                    current = target.clone();
+                }
+                None => {
+                    return saw_alias.then_some(SubscriptionHostTarget::Alias(current));
+                }
+            }
+        }
+        None
     }
 
     /// Static labels outrank single-label wildcards, then suffix wildcards.
@@ -275,6 +339,232 @@ fn match_rank(pattern: &str, host: &str) -> Option<Vec<u8>> {
     })
 }
 
+fn parse_listen_endpoint(root: &Mapping) -> Option<(Option<IpAddr>, u16)> {
+    let raw = root.get("listen")?.as_str()?.trim();
+    let rest = match raw.split_once("://") {
+        Some((scheme, after))
+            if scheme.eq_ignore_ascii_case("udp")
+                || scheme.eq_ignore_ascii_case("tcp")
+                || scheme.eq_ignore_ascii_case("tcp+udp")
+                || scheme.eq_ignore_ascii_case("udp+tcp") =>
+        {
+            after
+        }
+        Some(_) => return None,
+        None => raw,
+    };
+    if let Ok(addr) = rest.parse::<SocketAddr>() {
+        return (addr.port() != 0).then_some((Some(addr.ip()), addr.port()));
+    }
+    let port_str = rest.strip_prefix(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    (port != 0).then_some((None, port))
+}
+
+fn split_upstream_host_port(upstream: &DnsUpstream) -> Option<(&str, u16)> {
+    let addr = upstream.address.as_str();
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse().ok()?
+        } else if after.is_empty() {
+            default_port(upstream.protocol)
+        } else {
+            return None;
+        };
+        return Some((host, port));
+    }
+    if addr.parse::<IpAddr>().is_ok() {
+        return Some((addr, default_port(upstream.protocol)));
+    }
+    match addr.split_once(':') {
+        Some((host, port_str)) => Some((host, port_str.parse().ok()?)),
+        None => Some((addr, default_port(upstream.protocol))),
+    }
+}
+
+fn is_self_listen_upstream(
+    upstream: &DnsUpstream,
+    (listen_ip, listen_port): (Option<IpAddr>, u16),
+) -> bool {
+    if !matches!(upstream.protocol, DnsProtocol::Udp | DnsProtocol::Tcp) {
+        return false;
+    }
+    let Some((host, port)) = split_upstream_host_port(upstream) else {
+        return false;
+    };
+    if port != listen_port {
+        return false;
+    }
+    match listen_ip {
+        None => {
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }
+        Some(ip) if ip.is_unspecified() || ip.is_loopback() => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|addr| addr.is_loopback() || addr == ip)
+        }
+        Some(specific) => host.parse::<IpAddr>().is_ok_and(|addr| addr == specific),
+    }
+}
+
+fn normalize_domain_pattern(
+    base: &SettingPath,
+    key: &'static str,
+    index: usize,
+    raw: &Value,
+) -> Result<String, DetailedConfigError> {
+    let pattern = raw
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| indexed(invalid(base, key), index))?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let suffix = pattern
+        .strip_prefix("+.")
+        .or_else(|| pattern.strip_prefix("*."))
+        .or_else(|| pattern.strip_prefix('.'))
+        .unwrap_or(&pattern);
+    if !valid_dns_name(suffix) {
+        return Err(indexed(unsupported(base, key), index));
+    }
+    Ok(pattern)
+}
+
+fn push_unique_ip(ips: &mut Vec<IpAddr>, ip: IpAddr) {
+    if !ips.contains(&ip) {
+        ips.push(ip);
+    }
+}
+
+fn parse_host_target(
+    base: &SettingPath,
+    index: usize,
+    pattern: &str,
+    value: &Value,
+) -> Result<SubscriptionHostTarget, DetailedConfigError> {
+    match value {
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(indexed(invalid(base, "hosts"), index));
+            }
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                return Ok(SubscriptionHostTarget::Addresses(vec![ip]));
+            }
+            if trimmed.contains(',') {
+                let mut ips = Vec::new();
+                for part in trimmed.split(',') {
+                    let ip: IpAddr = part
+                        .trim()
+                        .parse()
+                        .map_err(|_| indexed(invalid(base, "hosts"), index))?;
+                    push_unique_ip(&mut ips, ip);
+                }
+                if ips.is_empty() {
+                    return Err(indexed(invalid(base, "hosts"), index));
+                }
+                return Ok(SubscriptionHostTarget::Addresses(ips));
+            }
+            let alias = trimmed.trim_end_matches('.').to_ascii_lowercase();
+            if !valid_dns_name(&alias) || alias == pattern {
+                return Err(indexed(invalid(base, "hosts"), index));
+            }
+            Ok(SubscriptionHostTarget::Alias(alias))
+        }
+        Value::Sequence(values) => {
+            if values.is_empty() {
+                return Err(indexed(invalid(base, "hosts"), index));
+            }
+            let mut ips = Vec::new();
+            for item in values {
+                let ip: IpAddr = item
+                    .as_str()
+                    .map(str::trim)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| indexed(invalid(base, "hosts"), index))?;
+                push_unique_ip(&mut ips, ip);
+            }
+            Ok(SubscriptionHostTarget::Addresses(ips))
+        }
+        _ => Err(indexed(invalid(base, "hosts"), index)),
+    }
+}
+
+fn hosts(
+    base: &SettingPath,
+    root: &Mapping,
+) -> Result<Vec<SubscriptionDnsHost>, DetailedConfigError> {
+    let Some(value) = root.get("hosts").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let mapping = value.as_mapping().ok_or_else(|| invalid(base, "hosts"))?;
+    if mapping.len() > MAX_HOSTS {
+        return Err(indexed(unsupported(base, "hosts"), MAX_HOSTS));
+    }
+    let parsed: Vec<SubscriptionDnsHost> = mapping
+        .iter()
+        .enumerate()
+        .map(|(index, (pattern_val, value))| {
+            let pattern = normalize_domain_pattern(base, "hosts", index, pattern_val)?;
+            let target = parse_host_target(base, index, &pattern, value)?;
+            Ok(SubscriptionDnsHost { pattern, target })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    check_host_alias_chains(base, &parsed)?;
+    Ok(parsed)
+}
+
+fn select_host_target<'a>(
+    entries: &'a [SubscriptionDnsHost],
+    host: &str,
+) -> Option<&'a SubscriptionHostTarget> {
+    entries
+        .iter()
+        .filter_map(|entry| match_rank(&entry.pattern, host).map(|rank| (rank, &entry.target)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, target)| target)
+}
+
+fn check_host_alias_chains(
+    base: &SettingPath,
+    entries: &[SubscriptionDnsHost],
+) -> Result<(), DetailedConfigError> {
+    for (index, entry) in entries.iter().enumerate() {
+        let SubscriptionHostTarget::Alias(first) = &entry.target else {
+            continue;
+        };
+        let mut current = first.as_str();
+        let mut visited = HashSet::new();
+        if !entry.pattern.starts_with("+.")
+            && !entry.pattern.starts_with("*.")
+            && !entry.pattern.starts_with('.')
+        {
+            visited.insert(entry.pattern.as_str());
+        }
+        let mut reached_terminal = false;
+        for _ in 0..MAX_HOST_ALIAS_DEPTH {
+            if !visited.insert(current) {
+                return Err(indexed(invalid(base, "hosts"), index));
+            }
+            match select_host_target(entries, current) {
+                Some(SubscriptionHostTarget::Alias(next)) => current = next.as_str(),
+                Some(SubscriptionHostTarget::Addresses(_)) | None => {
+                    reached_terminal = true;
+                    break;
+                }
+            }
+        }
+        if !reached_terminal {
+            return Err(indexed(invalid(base, "hosts"), index));
+        }
+    }
+    Ok(())
+}
+
 fn active(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -301,20 +591,7 @@ fn policies(
         .iter()
         .enumerate()
         .map(|(index, (pattern, value))| {
-            let pattern = pattern
-                .as_str()
-                .map(str::trim)
-                .ok_or_else(|| indexed(invalid(base, key), index))?
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            let suffix = pattern
-                .strip_prefix("+.")
-                .or_else(|| pattern.strip_prefix("*."))
-                .or_else(|| pattern.strip_prefix('.'))
-                .unwrap_or(&pattern);
-            if !valid_dns_name(suffix) {
-                return Err(indexed(unsupported(base, key), index));
-            }
+            let pattern = normalize_domain_pattern(base, key, index, pattern)?;
             let upstreams = server_value(base, value, key).map_err(|e| indexed(e, index))?;
             if upstreams.is_empty() {
                 return Err(indexed(invalid(base, key), index));

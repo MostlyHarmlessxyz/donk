@@ -244,7 +244,7 @@ impl honk_outbound::bootstrap::NodeHostResolver for Routing {
             }
             if let Some(imported) = &policy.imported {
                 not_instrumented();
-                if imported.select(&host).is_some() {
+                if imported.resolve_host(&host).is_some() || imported.select(&host).is_some() {
                     return true;
                 }
             }
@@ -319,6 +319,39 @@ fn select_families(
 }
 
 impl ScopedDns {
+    async fn resolve_subtag(
+        &self,
+        forwarder: &DnsForwarder,
+        router: &crate::dns::routing::DnsRouter,
+        tags: &[String],
+        host: &str,
+    ) -> Option<anyhow::Result<Vec<IpAddr>>> {
+        if tags.is_empty() || !router.has_node_rules() {
+            return None;
+        }
+        not_instrumented();
+        let upstream = router.select_node_upstream(host, tags)?;
+        if let Ok(tag) = crate::dns::planner::UpstreamTag::new(upstream)
+            && let Some(members) = forwarder.upstream_groups.get(&tag)
+        {
+            let names: Vec<String> = members
+                .iter()
+                .map(|member| member.as_str().to_owned())
+                .collect();
+            return Some(resolve_pool(&self.main, &names, host, self.strategy, None).await);
+        }
+        Some(
+            resolve_pool(
+                &self.main,
+                &[upstream.to_owned()],
+                host,
+                self.strategy,
+                None,
+            )
+            .await,
+        )
+    }
+
     async fn resolve(
         &self,
         forwarder: &DnsForwarder,
@@ -339,36 +372,47 @@ impl ScopedDns {
             None => host,
         };
         let router = forwarder.routing_snapshot();
-        if !policy.claim.tags.is_empty() && router.has_node_rules() {
+        if let Some(result) = self
+            .resolve_subtag(forwarder, &router, &policy.claim.tags, host)
+            .await
+        {
+            return result;
+        }
+        let imported_target;
+        let effective_host = if let Some(imported) = &policy.claim.imported {
             not_instrumented();
-            if let Some(upstream) = router.select_node_upstream(host, &policy.claim.tags) {
-                if let Ok(tag) = crate::dns::planner::UpstreamTag::new(upstream)
-                    && let Some(members) = forwarder.upstream_groups.get(&tag)
-                {
-                    let names: Vec<String> = members
-                        .iter()
-                        .map(|member| member.as_str().to_owned())
-                        .collect();
-                    return resolve_pool(&self.main, &names, host, self.strategy, None).await;
+            match imported.resolve_host(host) {
+                Some(honk_config::subscription::dns::SubscriptionHostTarget::Addresses(
+                    mut addresses,
+                )) => {
+                    if imported.ipv6 == Some(false) {
+                        addresses.retain(IpAddr::is_ipv4);
+                    }
+                    return select_families(self.strategy, addresses);
                 }
-                return resolve_pool(
-                    &self.main,
-                    &[upstream.to_owned()],
-                    host,
-                    self.strategy,
-                    None,
-                )
-                .await;
+                Some(honk_config::subscription::dns::SubscriptionHostTarget::Alias(alias)) => {
+                    imported_target = alias;
+                    if let Some(result) = self
+                        .resolve_subtag(forwarder, &router, &policy.claim.tags, &imported_target)
+                        .await
+                    {
+                        return result;
+                    }
+                    &imported_target
+                }
+                None => host,
             }
+        } else {
+            host
+        };
+        if let Some(imported) = &policy.claim.imported
+            && let (Some(pool), Some(upstreams)) = (&policy.pool, imported.select(effective_host))
+        {
+            let names = upstreams.iter().map(|u| u.name.clone()).collect::<Vec<_>>();
+            return resolve_pool(pool, &names, effective_host, self.strategy, imported.ipv6).await;
         }
-        if let Some(imported) = &policy.claim.imported {
-            not_instrumented();
-            if let (Some(pool), Some(upstreams)) = (&policy.pool, imported.select(host)) {
-                let names = upstreams.iter().map(|u| u.name.clone()).collect::<Vec<_>>();
-                return resolve_pool(pool, &names, host, self.strategy, imported.ipv6).await;
-            }
-        }
-        let addresses = honk_outbound::bootstrap::resolve_with(self.bootstrap, host).await?;
+        let addresses =
+            honk_outbound::bootstrap::resolve_with(self.bootstrap, effective_host).await?;
         select_families(self.strategy, addresses)
     }
 }

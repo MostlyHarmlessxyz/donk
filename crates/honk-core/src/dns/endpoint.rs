@@ -133,11 +133,26 @@ impl DnsEndpoint {
         let ips = if let Ok(ip) = self.host.parse::<IpAddr>() {
             vec![ip]
         } else if let Some(bootstrap) = self.imported_bootstrap.get() {
-            let ips = bootstrap.resolve(&self.host).await?;
-            if ips.is_empty() {
-                anyhow::bail!("bootstrap resolve '{}' returned no addresses", self.host);
+            match bootstrap.resolve(&self.host).await {
+                Ok(ips) if !ips.is_empty() => ips,
+                Ok(_) => match self.bootstrap_resolver {
+                    Some(resolver) => {
+                        resolve_configured_bootstrap(resolver, &self.host, budget, deadline).await?
+                    }
+                    None => {
+                        anyhow::bail!("bootstrap resolve '{}' returned no addresses", self.host)
+                    }
+                },
+                Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
+                    return Err(error);
+                }
+                Err(error) => match self.bootstrap_resolver {
+                    Some(resolver) => {
+                        resolve_configured_bootstrap(resolver, &self.host, budget, deadline).await?
+                    }
+                    None => return Err(error),
+                },
             }
-            ips
         } else {
             let ips = honk_outbound::bootstrap::resolve_upstream_with_admission(
                 self.bootstrap_resolver,
@@ -184,6 +199,25 @@ impl DnsEndpoint {
         }
         Ok(addresses)
     }
+}
+
+async fn resolve_configured_bootstrap(
+    resolver: honk_outbound::bootstrap::BootstrapResolver,
+    host: &str,
+    budget: &DnsSocketBudget,
+    deadline: Instant,
+) -> anyhow::Result<Vec<IpAddr>> {
+    let _permit = budget.acquire_bootstrap_until(deadline).await?;
+    let ips = tokio::time::timeout_at(deadline, resolver.query(host))
+        .await
+        .map_err(|_| anyhow::anyhow!("bootstrap resolve '{host}' timed out"))?
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!("bootstrap resolve '{host}'"))
+        })?;
+    if ips.is_empty() {
+        anyhow::bail!("bootstrap resolve '{host}' returned no addresses");
+    }
+    Ok(ips)
 }
 
 fn default_port(protocol: DnsProtocol) -> u16 {
