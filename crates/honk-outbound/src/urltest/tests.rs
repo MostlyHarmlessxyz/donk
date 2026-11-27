@@ -1119,3 +1119,148 @@ async fn test_exchange_http1_assertion_rejects_cn_redirect_and_never_falls_back(
     .await
     .expect("clean GET 200 passes without body read");
 }
+
+#[tokio::test]
+async fn test_urltest_group_with_spec_enforces_method_and_assertions() {
+    use honk_config::check::GroupCheckSpec;
+    use tokio::io::AsyncBufReadExt;
+
+    async fn spawn_behavior_server(poisoned: bool) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        loop {
+                            let mut hdr = String::new();
+                            match reader.read_line(&mut hdr).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let response: &[u8] = if line.starts_with("HEAD ") {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                        } else if poisoned {
+                            b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com.hk/url?pref=hkredirect\r\nContent-Length: 0\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                        };
+                        if reader.get_mut().write_all(response).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[derive(Debug)]
+    struct NodeRoutedHandler {
+        clean_id: uuid::Uuid,
+        clean_addr: SocketAddr,
+        poisoned_addr: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl TcpOutbound for NodeRoutedHandler {
+        async fn dial(
+            &self,
+            node: &Node,
+            _target: SocketAddr,
+            domain: Option<&str>,
+            timeout: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            let dest = if node.id == self.clean_id {
+                self.clean_addr
+            } else {
+                self.poisoned_addr
+            };
+            let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(dest))
+                .await
+                .map_err(|_| anyhow!("connect timeout"))??;
+            Ok(ProxyStream {
+                stream: Box::new(stream),
+                target_addr: dest,
+                target_domain: domain.map(str::to_owned),
+            })
+        }
+    }
+
+    let clean_addr = spawn_behavior_server(false).await;
+    let poisoned_addr = spawn_behavior_server(true).await;
+
+    let clean = make_node("clean");
+    let poisoned = make_node("poisoned");
+    let mut registry = ProxyRegistry::new();
+    registry.register(crate::proxy::ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(NodeRoutedHandler {
+            clean_id: clean.id,
+            clean_addr,
+            poisoned_addr,
+        }),
+    ));
+    let registry = Arc::new(registry);
+    let alive_set = Arc::new(AliveDialerSet::new());
+    let members = vec![clean.clone(), poisoned.clone()];
+    for m in &members {
+        alive_set.register_node(m.id, m.name.clone(), Some(m.address.clone()));
+    }
+    let published = crate::runtime::OutboundRuntimeRegistry::build(&members)
+        .unwrap()
+        .into_shared();
+    let runtime = published.read().clone();
+    let manager = Arc::new(GroupManager::with_alive_set(
+        &[],
+        &members,
+        Some(Arc::clone(&alive_set)),
+    ));
+    let tickets: Vec<_> = members
+        .iter()
+        .map(|m| (m, alive_set.probe_ticket(m.id)))
+        .collect();
+
+    // Include a dae comma-separated literal fallback IP to prove literal parsing works too.
+    let spec = GroupCheckSpec {
+        url: format!("http://example.invalid:{}/,127.0.0.1", clean_addr.port()),
+        http_method: Some("GET".into()),
+        expect_status: Some("200".into()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+    let results = urltest_group_with_spec(
+        &tickets,
+        &runtime,
+        &published,
+        &registry,
+        &alive_set,
+        &spec,
+        "HEAD",
+        Duration::from_secs(2),
+        manager,
+        ProbeCancellation::default(),
+    )
+    .await;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "clean");
+    assert!(results[0].1.is_ok(), "clean node must pass spec delay");
+    assert_eq!(results[1].0, "poisoned");
+    let err = results[1]
+        .1
+        .as_ref()
+        .expect_err("poisoned node must fail spec delay");
+    assert_eq!(assertion_failure(err).unwrap().code, "location_rejected");
+    // Global health of poisoned node remains unaffected.
+    assert!(alive_set.is_alive_for(poisoned.id, ProbeDomain::Tcp, IpVersion::V4));
+}

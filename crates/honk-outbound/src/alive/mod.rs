@@ -1095,7 +1095,7 @@ impl AliveDialerSet {
             }
         }
         for (group, spec) in self.group_check_specs() {
-            if !self.is_group_idle(&group)
+            if !self.is_custom_url_group_idle(&group, &spec)
                 || !self.pinned_url_members_for(&group).is_empty()
                 || dead_specs.contains(&spec)
             {
@@ -1175,7 +1175,7 @@ impl AliveDialerSet {
     /// Extract the comma-separated literal fallback IPs from a dae-format
     /// check URL (`http://host,ip4,ip6`) as socket addresses on the URL's
     /// port. Go: the non-URL entries of `TcpCheckOptionRaw.Raw`.
-    fn parse_check_literals(check_url: &str, port: u16) -> Vec<SocketAddr> {
+    pub(crate) fn parse_check_literals(check_url: &str, port: u16) -> Vec<SocketAddr> {
         check_url
             .split(',')
             .skip(1)

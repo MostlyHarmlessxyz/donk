@@ -400,9 +400,14 @@ impl AliveDialerSet {
 
     /// Whether any probe result has been recorded for (member tag, url).
     pub fn has_url_state(&self, node_id: &str, url: &str) -> bool {
+        self.has_spec_state(node_id, &GroupCheckSpec::plain(url))
+    }
+
+    /// Whether any probe result has been recorded for (member tag, spec).
+    pub fn has_spec_state(&self, node_id: &str, spec: &GroupCheckSpec) -> bool {
         self.url_states
             .read()
-            .contains_key(&(node_id.to_string(), GroupCheckSpec::plain(url)))
+            .contains_key(&(node_id.to_string(), spec.clone()))
     }
 
     /// Moving-average latency for (member tag, check_url) — the ranking
@@ -777,6 +782,34 @@ impl AliveDialerSet {
             }
         }
         Some(slot)
+    }
+
+    /// Whether a custom-`check_url` group should follow lazy idle suspension.
+    /// Groups with response assertions (`check_expect_status` /
+    /// `check_reject_location`) probe eagerly regardless of idle state so
+    /// the first flow after startup or reload never lands on an unchecked exit.
+    #[inline]
+    pub(super) fn is_custom_url_group_idle(&self, group: &str, spec: &GroupCheckSpec) -> bool {
+        !spec.has_assertions() && self.is_group_idle(group)
+    }
+
+    /// Queue immediate probes for every assertion-bearing custom-`check_url`
+    /// group that has at least one member without a recorded probe result for
+    /// its active spec. Called at health-loop startup and after reload
+    /// publication guards drop.
+    pub fn wake_unprobed_assertion_groups(&self) {
+        for (group, spec) in self.group_check_specs() {
+            if !spec.has_assertions() {
+                continue;
+            }
+            let members = self.url_members_for(&group);
+            if members
+                .iter()
+                .any(|member| !self.has_spec_state(&member.tag, &spec))
+            {
+                self.enqueue_url_group_wake(&group);
+            }
+        }
     }
 
     /// Whether a registered group is currently idle. Never-active automatic
