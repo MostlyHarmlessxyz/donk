@@ -113,6 +113,8 @@ group {
 - 測量請求失敗時，探測不再退回使用預熱 `HEAD` 的樣本。
 - 優先驗證 `check_reject_location`，再驗證 `check_expect_status`，對應失敗原因為 `location_rejected` 或 `status_mismatch`。
 - 一旦確認斷言失敗，首次失敗即立即在該 `(check_url, check_http_method, check_expect_status, check_reject_location)` 規格下排除該成員（無須連續三次失敗），首次進入排除記錄一條 `WARN`（持續期間記錄 `DEBUG`），並同時阻止該成員在採用同一規格的群組內參與 TCP 與 UDP 選路。
+- 設定了回應斷言的代理群組在啟動、reload（規格變更或加入尚未探測的新成員時）、網路變化及週期／復原探測中均主動執行探測，不受 `idle_timeout` 閒置暫停影響，避免重新啟動或重新整理後的首批流量落到未檢查的節點。
+- 對設定了 `check_url` 的非 Selector 群組，Clash `GET /group/{name}/delay` 與 `GET /proxies/{name}/delay` 使用該群組設定的完整檢查規格（`check_url`、`check_http_method`、`check_expect_status`、`check_reject_location`）而非查詢參數 `url`，斷言失敗的成員會從延遲結果中省略且不會將節點標示為全域失效。
 - 節點的全域健康域及使用其他規格的代理群組不受影響；單葉節點 TCP 最後嘗試規則不會繞過斷言排除；斷言失敗對 Score 探測回饋保持中立。
 - 連續兩次探測通過後恢復資格（恢復時記錄一條 `INFO`）。
 - Clash `GET /proxies` 與 `GET /proxies/{name}` 在群組物件的 `excluded.<member>.{reason, detail}` 中顯示目前排除原因；原生 `GET /api/v1/groups` 在 `config.x-honk` 中顯示已設定的斷言項，並在 `runtime.health[].error` 中記錄 `location_rejected` / `status_mismatch`。
