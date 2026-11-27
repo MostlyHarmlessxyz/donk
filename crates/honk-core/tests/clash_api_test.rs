@@ -2532,3 +2532,134 @@ async fn stats_exposes_udp_metrics() {
     assert_eq!(warm["sessions"]["juicity"], 0);
     assert_eq!(warm["sessions"]["hysteria2"], 0);
 }
+
+#[tokio::test]
+async fn test_proxies_expose_group_check_assertion_exclusions() {
+    use honk_config::check::GroupCheckSpec;
+    use honk_outbound::alive::{HttpProbeOutcome, HttpProbeResult, HttpProber, ProbeCancellation};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct StubAssertionProber {
+        poisoned: uuid::Uuid,
+        google_spec: GroupCheckSpec,
+    }
+
+    impl HttpProber for StubAssertionProber {
+        fn probe_http(
+            &self,
+            _: uuid::Uuid,
+            _: SocketAddr,
+            _: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            Box::pin(async { HttpProbeResult::WarmSuccess(Duration::from_millis(10)).into() })
+        }
+
+        fn probe_http_spec(
+            &self,
+            node_id: uuid::Uuid,
+            _: SocketAddr,
+            spec: &GroupCheckSpec,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            let result = if node_id == self.poisoned && spec == &self.google_spec {
+                HttpProbeResult::AssertionFailure {
+                    code: "location_rejected",
+                    detail: "HTTP 302 Location matched 'pref=hkredirect'".into(),
+                }
+            } else {
+                HttpProbeResult::WarmSuccess(Duration::from_millis(10))
+            };
+            Box::pin(async move { result.into() })
+        }
+    }
+
+    let (a, b) = (make_node("node-a"), make_node("node-b"));
+    let google = Group {
+        name: "google".into(),
+        policy: GroupPolicy::URLTest,
+        nodes: vec![a.id, b.id],
+        check_url: Some("http://127.0.0.1:80/".into()),
+        check_http_method: Some("GET".into()),
+        check_expect_status: Some("200".into()),
+        check_reject_location: Some("pref=hkredirect".into()),
+        ..Default::default()
+    };
+    let plain = Group {
+        name: "plain".into(),
+        policy: GroupPolicy::URLTest,
+        nodes: vec![a.id, b.id],
+        check_url: Some("http://127.0.0.1:80/".into()),
+        ..Default::default()
+    };
+    let google_spec = google.check_spec().unwrap();
+    let app = spawn_app_with_config(
+        Config {
+            nodes: vec![a.clone(), b.clone()],
+            groups: vec![google, plain],
+            ..Default::default()
+        },
+        "",
+        "",
+    )
+    .await;
+    let client = http_client();
+
+    // Clean state omits `excluded` from group payloads.
+    let before: serde_json::Value = client
+        .get(app.url("/proxies/google"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(before.get("excluded").is_none());
+
+    app.state
+        .alive_set
+        .set_http_probe(
+            Arc::new(StubAssertionProber {
+                poisoned: a.id,
+                google_spec,
+            }),
+            "http://127.0.0.1:80/".into(),
+            "HEAD".into(),
+        )
+        .await;
+    app.state.alive_set.mark_group_active("google");
+    app.state.alive_set.mark_group_active("plain");
+    app.state
+        .alive_set
+        .run_health_check_cycle_concurrent(Duration::from_secs(2), 4)
+        .await;
+
+    let single: serde_json::Value = client
+        .get(app.url("/proxies/google"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single["excluded"]["node-a"]["reason"], "location_rejected");
+    assert_eq!(
+        single["excluded"]["node-a"]["detail"],
+        "HTTP 302 Location matched 'pref=hkredirect'"
+    );
+    assert!(single["excluded"].get("node-b").is_none());
+
+    let all: serde_json::Value = client
+        .get(app.url("/proxies"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all["proxies"]["google"]["excluded"], single["excluded"]);
+    assert!(all["proxies"]["plain"].get("excluded").is_none());
+}

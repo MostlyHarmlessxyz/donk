@@ -478,12 +478,29 @@ fn group_value(
         })
         .map(|member| member["id"].clone());
     result["members"] = json!(members);
-    result["config"] = json!({
+    let mut group_config = json!({
         "default_member_id": default_id, "final_outbound": group.final_outbound,
         "check_url": check_url(group), "check_interval": group.check_interval.filter(|value| *value > 0),
         "tolerance": tolerance(group), "idle_timeout": group.idle_timeout,
         "interrupt_connections": interrupt_connections(group)
     });
+    if group.check_http_method.is_some()
+        || group.check_expect_status.is_some()
+        || group.check_reject_location.is_some()
+    {
+        let mut ext = serde_json::Map::new();
+        if let Some(method) = &group.check_http_method {
+            ext.insert("check_http_method".into(), json!(method));
+        }
+        if let Some(expect) = &group.check_expect_status {
+            ext.insert("check_expect_status".into(), json!(expect));
+        }
+        if let Some(reject) = &group.check_reject_location {
+            ext.insert("check_reject_location".into(), json!(reject));
+        }
+        group_config["x-honk"] = Value::Object(ext);
+    }
+    result["config"] = group_config;
     result["runtime"] = json!({ "selection": { "tcp": tcp, "udp": udp }, "health": group_health(manager, group, identity, alive) });
     result["capabilities"] = json!({
         "can_select": group.policy == honk_config::group::GroupPolicy::Selector, "can_override": group.policy != honk_config::group::GroupPolicy::Selector, "supports_nested_groups": true,

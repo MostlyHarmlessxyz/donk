@@ -491,6 +491,23 @@ fn build_group_proxy_info(
         "now": now,
         "history": history,
     });
+    if let Some(spec) = group.check_spec() {
+        let mut excluded = serde_json::Map::new();
+        for name in &node_names {
+            if let Some(reason) = alive_set.url_exclusion_for_spec(name, &spec) {
+                excluded.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "reason": reason.code,
+                        "detail": reason.detail,
+                    }),
+                );
+            }
+        }
+        if !excluded.is_empty() {
+            info["excluded"] = serde_json::Value::Object(excluded);
+        }
+    }
     if let Some((_, verification)) = verification {
         info["scoreVerification"] = verification;
     }

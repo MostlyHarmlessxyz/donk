@@ -106,7 +106,7 @@ impl ControlPlane {
         );
         // Fixed probe nodes are published below once GroupManager exists.
         alive_set.sync_idle_groups(&idle_group_registrations(&config));
-        alive_set.sync_group_check_urls(&group_check_url_registrations(&config));
+        alive_set.sync_group_check_specs(&group_check_url_registrations(&config));
         let group_manager =
             GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive_set.clone()));
         extend_route_health_dependencies(&config, &group_manager, &mut reachable);
