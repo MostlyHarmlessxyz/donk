@@ -10,7 +10,7 @@ name = "honk_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "honk-core"
+name = "donk"
 path = "src/main.rs"
 bench = false
 

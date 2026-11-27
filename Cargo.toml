@@ -15,8 +15,8 @@ exclude = ["crates/honk-ebpf", "fuzz"]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/Glassyiris/honk"
-authors = ["glassyiris <honk@catmint.cc> and honk contributors"]
+repository = "https://github.com/MostlyHarmlessxyz/donk"
+authors = ["MostlyHarmlessxyz", "glassyiris <honk@catmint.cc> and honk contributors"]
 
 [workspace.dependencies]
 # Internal

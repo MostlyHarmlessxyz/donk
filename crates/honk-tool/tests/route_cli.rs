@@ -57,7 +57,7 @@ fn geoip_fixture() -> Vec<u8> {
 }
 
 fn run_route(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_honk-tool"))
+    let out = Command::new(env!("CARGO_BIN_EXE_donk-tool"))
         .env_remove("DAE_LOCATION_ASSET")
         .args(args)
         .output()

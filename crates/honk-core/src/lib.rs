@@ -291,7 +291,7 @@ pub enum ConfigCommand {
 }
 
 #[derive(Parser, Debug)]
-#[command(author, version = VERSION, about, long_about = None, disable_version_flag = true)]
+#[command(name = "donk", author, version = VERSION, about, long_about = None, disable_version_flag = true)]
 #[command(arg(clap::Arg::new("version")
     .short('v')
     .long("version")
@@ -1984,6 +1984,15 @@ mod startup_lifecycle_tests {
     #[test]
     fn non_regular_log_destination_is_rejected() {
         assert!(open_log_file(std::path::Path::new("/dev/null")).is_err());
+    }
+
+    #[test]
+    fn cli_reports_donk_binary_name_and_version() {
+        use clap::CommandFactory as _;
+
+        let cmd = Cli::command();
+        assert_eq!(cmd.get_name(), "donk");
+        assert_eq!(cmd.render_version(), format!("donk {}\n", super::VERSION));
     }
 
     #[test]

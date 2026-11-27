@@ -1,5 +1,5 @@
-# honk — eBPF transparent proxy engine
-# https://github.com/Glassyiris/honk
+# donk — eBPF transparent proxy engine
+# https://github.com/MostlyHarmlessxyz/donk
 
 ebpf_toolchain := `sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' crates/honk-ebpf/rust-toolchain.toml`
 
@@ -156,15 +156,15 @@ clash-ci:
 
 # ── Run ──────────────────────────────────────────────────
 
-# Run honk-core with eBPF (clash API comes from config.dae experimental section)
+# Run donk with eBPF (clash API comes from config.dae experimental section)
 run-debug:
     cargo build --release -p honk-core --features "ebpf"
-    @pkill honk-core 2>/dev/null || true
+    @pkill -x donk 2>/dev/null || pkill -x honk-core 2>/dev/null || true
     @ip link del dae0 2>/dev/null || true
     @ip netns del daens 2>/dev/null || true
     @find /sys/fs/bpf -maxdepth 1 -type f ! -name UDP_DECISION_SEQUENCE ! -name ROUTING_GENERATION_SEQUENCE -delete 2>/dev/null || true
     sleep 1
-    RUST_LOG=info ./target/release/honk-core \
+    RUST_LOG=info ./target/release/donk \
         --config config.dae \
         --bpf-object crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
 
@@ -212,8 +212,8 @@ clean:
 # decision and routing generation sequence pins. The MASQUERADE/table-2023 lines remove only legacy
 # leftovers; no iptables rules are installed by the live engine.
 clean-all:
-    @echo "=== Stopping honk-core ==="
-    @pkill honk-core 2>/dev/null || true
+    @echo "=== Stopping donk / honk-core ==="
+    @pkill -x donk 2>/dev/null || pkill -x honk-core 2>/dev/null || true
     @sleep 1
     @echo "=== Removing link + netns ==="
     @ip link del dae0 2>/dev/null || true
@@ -232,7 +232,7 @@ clean-all:
 
 # Deploy to VyOS router (static musl binary)
 deploy-vyos HOST="10.10.10.1": build-musl
-    scp target/x86_64-unknown-linux-musl/release/honk-core "root@{{ HOST }}:/config/vyos-scripts/podman/dae/dae"
+    scp target/x86_64-unknown-linux-musl/release/donk "root@{{ HOST }}:/config/vyos-scripts/podman/dae/dae"
     ssh "root@{{ HOST }}" 'chmod +x /config/vyos-scripts/podman/dae/dae && /config/vyos-scripts/podman/dae/dae --help'
 
 # ── Dev ──────────────────────────────────────────────────

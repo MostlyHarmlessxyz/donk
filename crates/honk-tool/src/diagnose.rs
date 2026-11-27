@@ -30,7 +30,7 @@ pub async fn run(args: DiagnoseArgs) -> anyhow::Result<()> {
     match find_engine() {
         Some((pid, comm)) => println!("[ok] engine running: pid {pid} ({comm})"),
         None => {
-            println!("[FAIL] no honk-core/dae process found");
+            println!("[FAIL] no donk/honk-core/dae process found");
             issues += 1;
         }
     }
@@ -123,7 +123,10 @@ fn find_engine_in(
             continue;
         };
         let comm = comm.trim().to_string();
-        if comm == "honk-core" || comm == "honk" || comm == "dae" {
+        if matches!(
+            comm.as_str(),
+            "donk" | "donk-core" | "honk-core" | "honk" | "dae"
+        ) {
             return Some((pid, comm));
         }
     }
@@ -218,5 +221,11 @@ mod tests {
         let found = find_engine_in(entries.into_iter());
 
         assert_eq!(found, Some((200, "honk-core".to_owned())));
+
+        let donk_engine = dir.path().join("300");
+        std::fs::create_dir(&donk_engine).unwrap();
+        std::fs::write(donk_engine.join("comm"), "donk\n").unwrap();
+        let found_donk = find_engine_in([Ok(("300".into(), donk_engine))].into_iter());
+        assert_eq!(found_donk, Some((300, "donk".to_owned())));
     }
 }

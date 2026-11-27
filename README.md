@@ -4,7 +4,7 @@
 
 **Self-maintained Linux transparent-proxy engine in Rust (fork of [daeuniverse/honk](https://github.com/daeuniverse/honk)).**
 
-**[Documentation](https://daeuniverse.org/honk/)** / **[Web UI demo](https://demo.daeuniverse.org/)** / **[Upstream releases](https://github.com/daeuniverse/honk/releases)**
+**[Documentation](https://daeuniverse.org/honk/)** / **[Web UI demo](https://demo.daeuniverse.org/)** / **[Releases](https://github.com/MostlyHarmlessxyz/donk/releases)**
 
 English / [简体中文](README.zh.md)
 
@@ -14,7 +14,7 @@ English / [简体中文](README.zh.md)
 
 > **Early alpha, not recommended for production.** Expect breaking changes, incomplete features, and limited real-world validation.
 
-honk follows the design of dae's eBPF datapath and configuration syntax, and of sing-box's outbound groups and Clash API. It is an independent implementation, not a port of either project.
+donk follows the design of dae's eBPF datapath and configuration syntax, and of sing-box's outbound groups and Clash API. It is a self-maintained fork of [daeuniverse/honk](https://github.com/daeuniverse/honk).
 
 ## Capabilities
 
@@ -22,13 +22,13 @@ honk follows the design of dae's eBPF datapath and configuration syntax, and of 
 - Outbounds include SOCKS5, Shadowsocks/2022, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess, VLESS, `direct`, and `block`. Trojan, VMess, and VLESS support H2 XHTTP (`packet-up`, `stream-up`, `stream-one`). VMess is TCP-only. [Proxy chains](doc/en/reference/nodes.md#proxy-chains) (`front -> land`) carry TCP through two to four supported proxies. For UDP, every hop must qualify for tunneled TCP, including the entry, and the exit must be an eligible Trojan or native-UDP VLESS node. See [protocol limits](doc/en/reference/nodes.md).
 - Groups: Selector (the default), URLTest, LoadBalance, Fallback, and Score. Score uses business observations and bounded validation; see [group policies](doc/en/reference/groups.md#score-policy). A group [`exit`](doc/en/reference/groups.md#exit) appends a fixed exit to the selected path. Multi-hop UDP follows the same hop requirements as a chain.
 - DNS: UDP, TCP, DoT, DoH, DoQ, and DoH3 upstreams, optionally through a node or group, with routing and caching.
-- Configuration and control: dae syntax, subscriptions, reload, a Clash-compatible REST/WebSocket API, and the `honk-tool` CLI toolbox.
+- Configuration and control: dae syntax, subscriptions, reload, a Clash-compatible REST/WebSocket API, and the `donk` engine and `donk-tool` CLI toolbox.
 
 There is no FakeIP engine, full mihomo parity, or Windows/macOS datapath.
 
 ## Install
 
-Download an archive for your platform from [Releases](https://github.com/daeuniverse/honk/releases). Releases cover x86_64 and aarch64 Linux; `full` suits most deployments.
+Download an archive for your platform from [Releases](https://github.com/MostlyHarmlessxyz/donk/releases). Releases cover x86_64 and aarch64 Linux; `full` suits most deployments.
 
 | Build | Native API | Clash API | Embedded doona and doona lite |
 | --- | --- | --- | --- |
@@ -74,11 +74,11 @@ The workspace contains configuration, shared eBPF types, NFQUEUE, outbound, core
 
 Use [mock mode](doc/en/how-to-start.md#unprivileged-development) for unprivileged userspace development. `--mock-ebpf` does not intercept traffic or test the datapath.
 
-The rolling [Debug prerelease](https://github.com/daeuniverse/honk/releases/tag/debug) provides the latest `debug.*` build from `main` for testing. These use the release profile, not Cargo's debug profile; retention and publication follow the [release rules](.agents/rules/release.md).
+The rolling [Debug prerelease](https://github.com/MostlyHarmlessxyz/donk/releases/tag/debug) provides the latest `debug.*` build from `main` for testing. These use the release profile, not Cargo's debug profile; retention and publication follow the [release rules](.agents/rules/release.md).
 
 ## Report problems
 
-Report proxy, routing, and DNS problems in [honk issues](https://github.com/daeuniverse/honk/issues); report web interface problems in [doona issues](https://github.com/Zakkaus/doona/issues).
+Report proxy, routing, and DNS problems in [donk issues](https://github.com/MostlyHarmlessxyz/donk/issues); report web interface problems in [doona issues](https://github.com/Zakkaus/doona/issues).
 
 For vulnerabilities, follow [SECURITY.md](.github/SECURITY.md).
 
@@ -94,12 +94,15 @@ For vulnerabilities, follow [SECURITY.md](.github/SECURITY.md).
 
 [GPL-3.0-only](LICENSE).
 
+`donk` is a modified fork of [`daeuniverse/honk`](https://github.com/daeuniverse/honk), independently maintained and modified by `MostlyHarmlessxyz` starting 2026-11 under `GPL-3.0-only`.
+
 ```text
 SPDX-License-Identifier: GPL-3.0-only
+Copyright (c) 2026, MostlyHarmlessxyz
 Copyright (c) 2025, glassyiris <honk@catmint.cc> and honk contributors
 ```
 
-The development-only [dae parser oracle](tools/dae-parse/README.md) links dae (AGPL-3.0-only). It is never shipped or linked into `honk-core`.
+The development-only [dae parser oracle](tools/dae-parse/README.md) links dae (AGPL-3.0-only). It is never shipped or linked into `donk`.
 
 ## TODO
 

@@ -623,7 +623,7 @@ fn test_daemon_reports_timer_diagnostics_on_startup_and_sighup() {
         )
     };
     std::fs::write(&path, source("1m")).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_honk-core"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_donk"))
         .arg("--config")
         .arg(&path)
         .arg("--mock-ebpf")
@@ -746,7 +746,7 @@ fn test_mode_command_rejects_dae_without_rewriting() {
     let source = "# preserve the dae source\nglobal {\n    log_level: info\n}\n";
     std::fs::write(&path, source).expect("write dae source");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_honk-core"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_donk"))
         .args([
             "--config",
             path.to_str().expect("utf-8 config path"),

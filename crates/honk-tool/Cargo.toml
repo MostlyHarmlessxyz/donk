@@ -2,10 +2,10 @@
 name = "honk-tool"
 version.workspace = true
 edition = "2024"
-description = "honk CLI toolbox: subscription checks, datapath diagnostics"
+description = "donk CLI toolbox: subscription checks, datapath diagnostics"
 
 [[bin]]
-name = "honk-tool"
+name = "donk-tool"
 path = "src/main.rs"
 
 [features]

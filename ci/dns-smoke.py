@@ -59,11 +59,11 @@ def _build_release_binary(project_root: Path) -> Path:
             raise SmokeFailure(f"HONK_CORE_BIN is not an executable file: {binary}")
         return binary
 
-    binary = _cargo_target_dir(project_root) / "release" / "honk-core"
+    binary = _cargo_target_dir(project_root) / "release" / "donk"
     with tempfile.TemporaryFile(mode="w+b") as output:
         try:
             result = subprocess.run(
-                ["cargo", "build", "--release", "-p", "honk-core", "--bin", "honk-core"],
+                ["cargo", "build", "--release", "-p", "honk-core", "--bin", "donk"],
                 cwd=project_root,
                 stdin=subprocess.DEVNULL,
                 stdout=output,

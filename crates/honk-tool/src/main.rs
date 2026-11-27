@@ -17,7 +17,7 @@ mod sub;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "honk-tool", version = honk_core::VERSION, about = "honk CLI toolbox", disable_version_flag = true)]
+#[command(name = "donk-tool", version = honk_core::VERSION, about = "donk CLI toolbox", disable_version_flag = true)]
 #[command(arg(clap::Arg::new("version")
     .short('v')
     .long("version")

@@ -4,7 +4,7 @@
 
 **用 Rust 编写的自维护 Linux 透明代理引擎（分叉自 [daeuniverse/honk](https://github.com/daeuniverse/honk)）。**
 
-**[文档](https://daeuniverse.org/zh-CN/honk/)** / **[网页界面示范](https://demo.daeuniverse.org/)** / **[上游下载](https://github.com/daeuniverse/honk/releases)**
+**[文档](https://daeuniverse.org/zh-CN/honk/)** / **[网页界面示范](https://demo.daeuniverse.org/)** / **[下载发布](https://github.com/MostlyHarmlessxyz/donk/releases)**
 
 [English](README.md) / 简体中文
 
@@ -14,7 +14,7 @@
 
 > **早期 alpha，不建议用于生产。** 可能发生破坏性变更，部分功能尚未完成，真实环境验证仍然有限。
 
-honk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash API 参考 sing-box 的设计。它是独立实现，并非任一项目的移植。
+donk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash API 参考 sing-box 的设计。它是基于 [daeuniverse/honk](https://github.com/daeuniverse/honk) 独立维护的衍生分支。
 
 ## 功能概览
 
@@ -22,13 +22,13 @@ honk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash 
 - 出站：SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Hysteria2、TUIC、Juicity、VMess、VLESS、`direct` 和 `block`。Trojan/VMess/VLESS 支持 H2 XHTTP（`packet-up`、`stream-up`、`stream-one`），VMess 仅支持 TCP。[链式节点](doc/zh/reference/nodes.md#链式节点)（`front -> land`）让 TCP 依次经过两到四个符合各跳限制的代理节点。用于 UDP 时，每跳（包括入口）都必须支持隧道 TCP，出口必须是合格的 Trojan 或原生 UDP VLESS 节点。详见[协议限制](doc/zh/reference/nodes.md)。
 - 组策略：Selector（默认）、URLTest、LoadBalance、Fallback 和 Score。Score 使用业务观测与有界验证，详见[组策略参考](doc/zh/reference/groups.md#score-策略)。组的 [`exit`](doc/zh/reference/groups.md#出口) 把固定出口附加到选中的路径。多跳 UDP 的各跳要求与链式节点相同。
 - DNS：支持 UDP、TCP、DoT、DoH、DoQ、DoH3 上游，可经节点或组出站，并提供路由和缓存。
-- 配置与控制：dae 语法、订阅、重载、Clash 兼容 REST/WebSocket API，以及 `honk-tool` CLI 工具箱。
+- 配置与控制：dae 语法、订阅、重载、Clash 兼容 REST/WebSocket API，以及 `donk` 引擎与 `donk-tool` CLI 工具箱。
 
 不提供 FakeIP 引擎、完整 mihomo 兼容性或 Windows/macOS 数据面。
 
 ## 安装
 
-从 [Releases](https://github.com/daeuniverse/honk/releases) 下载适合目标平台的归档。发布物支持 x86_64 与 aarch64 Linux，一般用途建议选择 `full`。
+从 [Releases](https://github.com/MostlyHarmlessxyz/donk/releases) 下载适合目标平台的归档。发布物支持 x86_64 与 aarch64 Linux，一般用途建议选择 `full`。
 
 | 构建 | 原生 API | Clash API | 内嵌 doona 与 doona lite |
 | --- | --- | --- | --- |
@@ -74,11 +74,11 @@ honk 可配合以下两类网页界面使用：
 
 无 root 的用户态开发可使用 [mock 模式](doc/zh/how-to-start.md#无-root-开发)。`--mock-ebpf` 不会拦截流量，不能代替数据面测试。
 
-滚动的 [Debug 预发布](https://github.com/daeuniverse/honk/releases/tag/debug)提供来自 `main` 的最新 `debug.*` 测试构建。它们使用 release profile，并非 Cargo debug profile；保留期限与发布流程见[发布规则](.agents/rules/release.md)。
+滚动的 [Debug 预发布](https://github.com/MostlyHarmlessxyz/donk/releases/tag/debug)提供来自 `main` 的最新 `debug.*` 测试构建。它们使用 release profile，并非 Cargo debug profile；保留期限与发布流程见[发布规则](.agents/rules/release.md)。
 
 ## 报告问题
 
-代理、路由和 DNS 问题请提交至 [honk issues](https://github.com/daeuniverse/honk/issues)；网页界面问题请提交至 [doona issues](https://github.com/Zakkaus/doona/issues)。
+代理、路由和 DNS 问题请提交至 [donk issues](https://github.com/MostlyHarmlessxyz/donk/issues)；网页界面问题请提交至 [doona issues](https://github.com/Zakkaus/doona/issues)。
 
 安全漏洞请按 [SECURITY.md](.github/SECURITY.md) 报告。
 
@@ -94,12 +94,15 @@ honk 可配合以下两类网页界面使用：
 
 [GPL-3.0-only](LICENSE)。
 
+`donk` 是基于 [`daeuniverse/honk`](https://github.com/daeuniverse/honk) 修改的衍生分支，自 2026-11 起由 `MostlyHarmlessxyz` 按 `GPL-3.0-only` 许可证独立修改与维护。
+
 ```text
 SPDX-License-Identifier: GPL-3.0-only
+Copyright (c) 2026, MostlyHarmlessxyz
 Copyright (c) 2025, glassyiris <honk@catmint.cc> and honk contributors
 ```
 
-仅用于开发的 [dae 解析器 oracle](tools/dae-parse/README.md)链接了 dae（AGPL-3.0-only）。它不随发布物分发，也不链接进 `honk-core`。
+仅用于开发的 [dae 解析器 oracle](tools/dae-parse/README.md)链接了 dae（AGPL-3.0-only）。它不随发布物分发，也不链接进 `donk`。
 
 ## TODO
 

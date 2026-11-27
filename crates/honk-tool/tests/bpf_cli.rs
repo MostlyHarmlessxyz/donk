@@ -1,7 +1,7 @@
 use std::process::Command;
 
 fn run_bpf(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_honk-tool"))
+    let out = Command::new(env!("CARGO_BIN_EXE_donk-tool"))
         .args(args)
         .output()
         .unwrap();

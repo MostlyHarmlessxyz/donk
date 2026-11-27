@@ -158,7 +158,7 @@ async fn sub_probes_imported_detour_chains_and_retains_forward_hops_under_limit(
 
     let sub_arg = sub_path.to_path_buf();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_honk-tool"))
+        Command::new(env!("CARGO_BIN_EXE_donk-tool"))
             .args([
                 "sub",
                 sub_arg.to_str().unwrap(),

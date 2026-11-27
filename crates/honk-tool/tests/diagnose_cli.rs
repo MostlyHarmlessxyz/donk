@@ -13,7 +13,7 @@ fn diagnose(api: &str) -> (tempfile::TempDir, Command) {
     )
     .unwrap();
     std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_honk-tool"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_donk-tool"));
     command
         .args(["diagnose", "--api", api, "--pin-root"])
         .arg(dir.path().join("missing-pins"))

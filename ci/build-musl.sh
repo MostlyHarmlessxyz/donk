@@ -2,8 +2,8 @@
 # Build static musl release binaries natively inside the Alpine 3.24 builder image.
 #
 # Usage:
-#   ci/build-musl.sh honk-core [--no-default-features] [--features ...] [cargo build args...]
-#   ci/build-musl.sh honk-tool [cargo build args...]
+#   ci/build-musl.sh donk [--no-default-features] [--features ...] [cargo build args...]
+#   ci/build-musl.sh donk-tool [cargo build args...]
 #
 # Environment overrides:
 #   HONK_CONTAINER_ENGINE      Container CLI to use (default: docker, fallback: podman)
@@ -13,7 +13,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: ci/build-musl.sh <honk-core|honk-tool> [cargo build args...]
+usage: ci/build-musl.sh <donk|honk-core|donk-tool|honk-tool> [cargo build args...]
 EOF
   exit 2
 }
@@ -23,9 +23,16 @@ pkg=$1
 shift
 
 case "$pkg" in
-  honk-core|honk-tool) ;;
+  donk|honk-core)
+    cargo_pkg=honk-core
+    bin_name=donk
+    ;;
+  donk-tool|honk-tool)
+    cargo_pkg=honk-tool
+    bin_name=donk-tool
+    ;;
   -h|--help) usage ;;
-  *) echo "error: unsupported package '$pkg' (expected honk-core or honk-tool)" >&2; usage ;;
+  *) echo "error: unsupported package '$pkg' (expected donk, honk-core, donk-tool, or honk-tool)" >&2; usage ;;
 esac
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -100,7 +107,7 @@ has_feature() {
 }
 
 # Pre-flight: eBPF object freshness, BTF presence, and exact toolchain pin.
-if [[ "$pkg" == "honk-core" ]] && has_feature ebpf; then
+if [[ "$cargo_pkg" == "honk-core" ]] && has_feature ebpf; then
   ebpf_crate="$repo_root/crates/honk-ebpf"
   ebpf_obj="$ebpf_crate/target/bpfel-unknown-none/release/honk-ebpf"
   ebpf_tc="${ebpf_obj}.toolchain"
@@ -137,7 +144,7 @@ fi
 
 # Pre-flight: doona standard + -lite sibling directories for native-ui.
 doona_args=()
-if [[ "$pkg" == "honk-core" ]] && has_feature native-ui; then
+if [[ "$cargo_pkg" == "honk-core" ]] && has_feature native-ui; then
   if [[ -z "${HONK_DOONA_DIR:-}" ]]; then
     echo "error: native-ui requires HONK_DOONA_DIR (run 'export HONK_DOONA_DIR=\$(ci/fetch-doona.sh)')" >&2
     exit 1
@@ -240,7 +247,8 @@ fi
   -e "GIT_CONFIG_KEY_0=safe.directory" \
   -e "GIT_CONFIG_VALUE_0=*" \
   -e "HONK_HOST_REV=$host_rev" \
-  -e "HONK_PKG=$pkg" \
+  -e "HONK_PKG=$cargo_pkg" \
+  -e "HONK_BIN=$bin_name" \
   -e "HONK_TARGET=$target" \
   "$image" \
   sh -eu -c '
@@ -252,7 +260,7 @@ fi
       fi
     fi
     cargo build --release -p "$HONK_PKG" --target "$HONK_TARGET" "$@"
-    bin="target/$HONK_TARGET/release/$HONK_PKG"
+    bin="target/$HONK_TARGET/release/$HONK_BIN"
     if readelf -l "$bin" | grep -q INTERP; then
       echo "error: $bin is dynamically linked (PT_INTERP present)" >&2
       readelf -l "$bin" | grep INTERP >&2
@@ -265,10 +273,10 @@ fi
     fi
   ' -- "$@"
 
-bin="$repo_root/target/$target/release/$pkg"
+bin="$repo_root/target/$target/release/$bin_name"
 actual_version=$("$bin" --version)
-if [[ -n "$expected_version" && "$actual_version" != "$pkg $expected_version" ]]; then
-  echo "error: unexpected --version output: got '$actual_version', expected '$pkg $expected_version'" >&2
+if [[ -n "$expected_version" && "$actual_version" != "$bin_name $expected_version" ]]; then
+  echo "error: unexpected --version output: got '$actual_version', expected '$bin_name $expected_version'" >&2
   exit 1
 fi
 echo "Verified static musl binary: $bin ($actual_version)"
