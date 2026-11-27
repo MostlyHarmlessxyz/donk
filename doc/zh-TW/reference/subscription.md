@@ -76,16 +76,17 @@ dns {
 
 | Clash 欄位 | 匯入行為 |
 | --- | --- |
-| `proxy-server-nameserver` | 非空時選擇節點專用解析分支。 |
-| `proxy-server-nameserver-policy` | 優先比對專用分支的節點網域；必須同時設定非空專用上游清單。 |
+| `proxy-server-nameserver` | 非空時選擇節點專用解析分支；若 UDP/TCP 項目指向 Clash 自身的 `dns.listen` 回環或同位址連接埠，則自動忽略以避免自轉發迴路並改用 `nameserver`。 |
+| `proxy-server-nameserver-policy` | 優先比對專用分支的節點網域；必須同時設定非空專用上游清單（若剝離自監聽項目後清單為空，則該原則仍作用於 `nameserver`）。 |
 | `nameserver-policy` | 沒有專用分支時比對節點網域。 |
 | `nameserver` | 一般分支預設上游；只有 policy 時，未符合的節點沿用本機 bootstrap。 |
+| `hosts` | 頂層 Clash `hosts` 對應（`use-hosts` 預設 `true`，`use-hosts: false` 時略過）於此訂閱節點網域的本機 `use_host` 別名與原網域明確 `subtag()` 規則之後生效，可解析為靜態 IP（受 `ipv6: false` 限制）或受限網域別名（最多 8 跳），別名目標繼續經由 `subtag()`、訂閱匯入 DNS 與 bootstrap。 |
 | `default-nameserver` | 只解析 DNS 上游本身的網域。明確設定的清單必須非空，端點主機必須為 IP；省略時沿用本機 bootstrap。 |
-| `ipv6` | 明確的 `false` 停用匯入策略的 AAAA 查詢；`true` 不越過本機位址族限制。 |
+| `ipv6` | 明確的 `false` 停用匯入策略的 AAAA 查詢及 `hosts` 中的靜態 IPv6 項目；`true` 不越過本機位址族限制。 |
 
 上游接受字串或清單，支援裸 IP 及大小寫不敏感的 UDP、TCP、TLS、HTTPS、HTTP/3（`h3://` 或 `http3://`）與 QUIC URL。HTTPS 與 HTTP/3 保留連接埠、路徑和查詢字串。網域鍵支援精確比對、`+.example.com`（本身和所有子網域）、`.example.com`（子網域）及 `*.example.com`（單層子網域）；字面標籤優先於單層萬用字元，後者優先於字尾。清單並行查詢，首個未截斷的有效 NOERROR 或 NXDOMAIN 回應勝出；NXDOMAIN 和空答案不會改用另一套策略。
 
-匯入上游透過帶 bypass mark 的直連 socket 存取。`default-nameserver` 不經節點解析器或代理；明確選擇它之後，失敗不會轉用系統 DNS。節點策略一旦選定，解析失敗就使該節點連線失敗。
+匯入上游透過帶 bypass mark 的直連 socket 存取。`default-nameserver` 不經節點解析器或代理；當明確的 `default-nameserver` 清單失敗（本機容量或取消拒絕除外）且已設定 `global.bootstrap_resolver` 時，會退回使用 `global.bootstrap_resolver`，且絕不退回 `/etc/resolv.conf` 系統 DNS。節點策略一旦選定，解析失敗就使該節點連線失敗。
 
 成功重新整理將節點和 DNS 一起發布，包括只有 DNS 變更的情況。有效新本文沒有 DNS 時清除舊策略；下載、解析或發布失敗則保留目前節點與 DNS。啟動從完整快取本文復原，使用相同解析器。重新載入採用目前已接受節點攜帶的 DNS 來源；開啟匯入時編譯此來源，來源無效則拒絕重新載入，關閉時撤銷策略，不需重新啟動。
 
@@ -93,7 +94,7 @@ dns {
 
 此功能只匯入節點 DNS，不載入完整 Clash 設定。監聽、FakeIP、TUN、代理群組和全域流量規則不匯入。Mihomo 的完整設定載入和 proxy-provider 重新整理是不同操作，後者不會合併全域 DNS。
 
-每個上游清單最多接受 8 個項目，單一訂閱最多接受 512 條策略規則和 64 個唯一上游伺服器，重複宣告的上游在同一訂閱內共用傳輸池。不支援的有效 DNS 語義會以欄位路徑和清單序號診斷拒絕候選：geosite/rule-set policy、URL userinfo、DNS URL fragment（包括 `#skip-cert-verify=true` 或代理選擇）、連接埠 `0`、`respect-rules: true`，以及一般分支中的 `fallback`/`fallback-filter`。專用分支不繼承一般 fallback，也不會把過濾語義簡化為逾時備援。缺少 DNS、null 或空區塊表示沒有匯入策略。非 Clash 訂閱維持原有行為。
+每個上游清單最多接受 8 個項目，單一訂閱最多接受 512 條策略規則、512 條 `hosts` 項目（別名鏈最多 8 跳）和 64 個唯一上游伺服器，重複宣告的上游在同一訂閱內共用傳輸池。不支援的有效 DNS 語義會以欄位路徑和清單序號診斷拒絕候選：geosite/rule-set policy、URL userinfo、DNS URL fragment（包括 `#skip-cert-verify=true` 或代理選擇）、連接埠 `0`、`respect-rules: true`，以及一般分支中的 `fallback`/`fallback-filter`。專用分支不繼承一般 fallback，也不會把過濾語義簡化為逾時備援。缺少 DNS、null 或空區塊表示沒有匯入策略。非 Clash 訂閱維持原有行為。
 
 `import_dns` 接受現有布林字面值，無效值拒絕設定。關閉時只保留 DNS 來源中繼資料，不驗證也不執行。診斷不輸出完整上游 URL 或憑證資料。
 

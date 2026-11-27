@@ -76,16 +76,17 @@ Replace the example subscription URLs with your own. Local hosts aliases and exp
 
 | Clash field | Imported behavior |
 | --- | --- |
-| `proxy-server-nameserver` | A nonempty list selects the dedicated node resolver branch. |
-| `proxy-server-nameserver-policy` | Overrides that branch for matching hosts; requires a nonempty `proxy-server-nameserver`. |
+| `proxy-server-nameserver` | A nonempty list selects the dedicated node resolver branch. UDP/TCP entries targeting Clash's own `dns.listen` loopback/matching address are ignored so self-forwarder loops fall through to `nameserver`. |
+| `proxy-server-nameserver-policy` | Overrides that branch for matching hosts; requires a nonempty `proxy-server-nameserver` (if self-listen stripping leaves `proxy-server-nameserver` empty, policies remain active over `nameserver`). |
 | `nameserver-policy` | Matches node hosts when the dedicated branch is absent. |
 | `nameserver` | Default for the ordinary branch. With policy alone, unmatched hosts retain local bootstrap. |
+| `hosts` | Top-level Clash `hosts` mappings (`use-hosts` defaults to `true`; `use-hosts: false` skips them) apply to that subscription's node hosts after local `use_host` aliases and explicit `subtag()` rules on the original host, resolving matching static IPs (honoring `ipv6: false`) or bounded domain aliases (`<= 8` hops) whose target then runs through `subtag()`, imported DNS, and bootstrap. |
 | `default-nameserver` | Resolves DNS upstream hostnames only. Explicit entries must have IP hosts and the list must be nonempty. Omission uses local bootstrap. |
-| `ipv6` | Explicit `false` disables imported AAAA queries; `true` does not override local address-family restrictions. |
+| `ipv6` | Explicit `false` disables imported AAAA queries and static IPv6 `hosts` entries; `true` does not override local address-family restrictions. |
 
 Upstreams accept a string or a list: bare IP, UDP, TCP, TLS, HTTPS, HTTP/3 (`h3://` or `http3://`) and QUIC URLs, with case-insensitive schemes. HTTPS and HTTP/3 retain their port, path and query string. Domain policy keys support exact names, `+.example.com` (apex and descendants), `.example.com` (descendants), and `*.example.com` (one label). Literal labels take precedence over single-label wildcards and suffix matches. Upstream lists race concurrently: the first valid non-truncated NOERROR or NXDOMAIN response wins. NXDOMAIN and empty answers do not retry through another policy.
 
-Imported DNS uses direct, bypass-marked sockets. `default-nameserver` resolves upstream hosts without passing through node DNS or proxies, and an explicitly selected bootstrap list never falls back to the system resolver. A selected node DNS policy's failure fails the node lookup rather than silently selecting local DNS.
+Imported DNS uses direct, bypass-marked sockets. `default-nameserver` resolves upstream hosts without passing through node DNS or proxies; when an explicit `default-nameserver` list fails (except on local capacity or cancellation rejection) and `global.bootstrap_resolver` is configured, it falls back to `global.bootstrap_resolver`, and never falls back to `/etc/resolv.conf`. A selected node DNS policy's failure fails the node lookup rather than silently selecting local DNS.
 
 Successful refreshes publish nodes and DNS together, including DNS-only changes. A valid body without DNS clears earlier imported DNS. Download, parsing or publication failure keeps the active nodes and DNS. Startup re-parses the cached full body with the same parser. Reload retains the DNS source accepted with the active nodes; enabling import compiles that source, and disabling it removes the imported policy. An invalid source rejects enablement. Changing this option does not require restarting the daemon.
 
@@ -93,7 +94,7 @@ Successful refreshes publish nodes and DNS together, including DNS-only changes.
 
 This is partial DNS import, not full Clash configuration loading. Listener, FakeIP, TUN, proxy groups and traffic rules are not imported. Full Mihomo configuration loading and proxy-provider refresh are distinct operations; provider refresh does not merge global DNS.
 
-Each server list accepts at most 8 upstreams, each subscription accepts at most 512 policy entries and 64 unique upstream servers, and duplicate upstream declarations share one transport pool per subscription. Unsupported active DNS semantics reject the subscription candidate with a field/index diagnostic: geosite/rule-set policies, userinfo, DNS URL fragments (including `#skip-cert-verify=true` or proxy selectors), port `0`, `respect-rules: true`, and ordinary-branch `fallback`/`fallback-filter`. The dedicated node branch does not inherit ordinary fallback. There is no timeout-only approximation of Mihomo fallback filtering. Missing, null or empty DNS contributes no policy. Non-Clash subscriptions retain their existing behavior.
+Each server list accepts at most 8 upstreams, each subscription accepts at most 512 policy entries, 512 `hosts` entries (with alias chains of at most 8 hops), and 64 unique upstream servers, and duplicate upstream declarations share one transport pool per subscription. Unsupported active DNS semantics reject the subscription candidate with a field/index diagnostic: geosite/rule-set policies, userinfo, DNS URL fragments (including `#skip-cert-verify=true` or proxy selectors), port `0`, `respect-rules: true`, and ordinary-branch `fallback`/`fallback-filter`. The dedicated node branch does not inherit ordinary fallback. There is no timeout-only approximation of Mihomo fallback filtering. Missing, null or empty DNS contributes no policy. Non-Clash subscriptions retain their existing behavior.
 
 The import switch accepts the normal boolean literals; invalid values reject configuration. When disabled, DNS is retained as source metadata without validation or execution. Diagnostics do not print complete upstream URLs or credentials.
 
