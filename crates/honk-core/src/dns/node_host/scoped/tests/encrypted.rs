@@ -249,3 +249,61 @@ async fn imported_policy_nxdomain_never_queries_its_default_or_local_fallback() 
     negative.abort();
     let _ = negative.await;
 }
+
+#[tokio::test]
+async fn failed_imported_default_nameserver_falls_back_to_configured_bootstrap_resolver() {
+    let closed_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_socket.local_addr().unwrap();
+    drop(closed_socket);
+
+    let fallback_bootstrap = server(Ipv4Addr::LOCALHOST, false).await;
+    let upstream = server(Ipv4Addr::new(192, 0, 2, 74), true).await;
+
+    let sub = provider(
+        "provider",
+        &format!(
+            "default-nameserver: ['udp://{closed_addr}']\nnameserver: ['tcp://dns.provider.test:{}']\nipv6: false",
+            upstream.address.port()
+        ),
+    );
+    let mut node = Node::from_share_link("socks5://node.provider.test:443").unwrap();
+    node.subscription_id = Some(sub.id);
+    let mut config = Config::default();
+    config.global.connect_timeout_ms = 500;
+    config.global.dns_resolve_timeout_ms = 200;
+    config.global.bootstrap_resolver = fallback_bootstrap.address.to_string();
+    config.dns.strategy = DnsStrategy::Ipv4Only;
+    config.subscriptions.push(sub);
+    config.nodes.push(node);
+
+    let (registry, _runtime, resources) = generation(&config, 4);
+    let addresses = tokio::time::timeout(
+        Duration::from_secs(3),
+        registry.resolve_node_host(config.nodes[0].id, "node.provider.test"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 74))]);
+    assert!(
+        fallback_bootstrap
+            .requests
+            .lock()
+            .iter()
+            .any(|host| host == "dns.provider.test")
+    );
+    assert_eq!(*upstream.requests.lock(), ["node.provider.test"]);
+    resources.close().await;
+
+    // Without `global.bootstrap_resolver`, an explicit `default-nameserver` failure still fails.
+    let mut no_bootstrap = config;
+    no_bootstrap.global.bootstrap_resolver.clear();
+    let (no_boot_reg, _rt, no_boot_res) = generation(&no_bootstrap, 4);
+    assert!(
+        no_boot_reg
+            .resolve_node_host(no_bootstrap.nodes[0].id, "node.provider.test")
+            .await
+            .is_err()
+    );
+    no_boot_res.close().await;
+}

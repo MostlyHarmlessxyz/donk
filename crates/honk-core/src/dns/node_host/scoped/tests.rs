@@ -932,3 +932,121 @@ async fn scoped_node_lookups_publish_not_instrumented_gaps_for_policy_and_alias_
     }));
     assert_trace(&retired_static_flow, false, "retired-unclaimed");
 }
+
+#[tokio::test]
+async fn imported_hosts_follow_local_use_host_and_subtag_precedence_and_feed_target_subtag() {
+    let subtag_srv = server(Ipv4Addr::new(192, 0, 2, 31), false).await;
+    let imported_srv = server(Ipv4Addr::new(192, 0, 2, 32), false).await;
+    let bootstrap_srv = server(Ipv4Addr::new(192, 0, 2, 33), false).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hosts_path = dir.path().join("hosts");
+    std::fs::write(
+        &hosts_path,
+        "local.node.test 192.0.2.34\nlocal-alias.node.test local.node.test\n",
+    )
+    .unwrap();
+
+    let mut config = honk_config::parser::parse_dae_config(&format!(
+        "dns {{\n upstream {{\n  subtag_dns: 'udp://{}' -> direct\n }}\n routing {{\n  request {{\n   subtag(mesl) && qname(suffix: dirvt.test) -> subtag_dns\n   subtag(mesl) && qname(full: override.911.test) -> subtag_dns\n  }}\n }}\n}}\n",
+        subtag_srv.address
+    ))
+    .unwrap();
+    config.global.bootstrap_resolver = bootstrap_srv.address.to_string();
+    config.dns.strategy = DnsStrategy::Both;
+    config.dns.hosts = vec![hosts_path.to_string_lossy().into_owned()];
+
+    let sub = provider(
+        "mesl",
+        &format!(
+            "nameserver: ['udp://{}']\n\
+             ipv6: false\n\
+             hosts:\n  'local-alias.node.test': '192.0.2.99'\n  'override.911.test': 'ignored.dirvt.test'\n  'transit.911.test': 'token.dirvt.test'\n  'imp-only.911.test': 'other.imported.test'\n  'static-ip.911.test': ['192.0.2.35', '2001:db8::35']\n",
+            imported_srv.address
+        ),
+    );
+    let mut n_local = Node::from_share_link("socks5://local-alias.node.test:1080#local").unwrap();
+    let mut n_override = Node::from_share_link("socks5://override.911.test:1080#override").unwrap();
+    let mut n_transit = Node::from_share_link("socks5://transit.911.test:1080#transit").unwrap();
+    let mut n_imp = Node::from_share_link("socks5://imp-only.911.test:1080#imp").unwrap();
+    let mut n_static = Node::from_share_link("socks5://static-ip.911.test:1080#static").unwrap();
+    for n in [
+        &mut n_local,
+        &mut n_override,
+        &mut n_transit,
+        &mut n_imp,
+        &mut n_static,
+    ] {
+        n.subscription_id = Some(sub.id);
+    }
+    let (id_local, id_override, id_transit, id_imp, id_static) = (
+        n_local.id,
+        n_override.id,
+        n_transit.id,
+        n_imp.id,
+        n_static.id,
+    );
+    config.subscriptions = vec![sub];
+    config.nodes = vec![n_local, n_override, n_transit, n_imp, n_static];
+
+    let hosts = crate::dns::forwarder::HostsSourceSet::load(&config.dns)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (registry, _runtime, resources) = generation_with_hosts(&config, 8, hosts);
+
+    // Local `use_host` alias wins over imported `hosts`.
+    assert_eq!(
+        registry
+            .resolve_node_host(id_local, "local-alias.node.test")
+            .await
+            .unwrap(),
+        [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 34))]
+    );
+    // Explicit `subtag()` matching original host wins over imported `hosts`.
+    assert_eq!(
+        registry
+            .resolve_node_host(id_override, "override.911.test")
+            .await
+            .unwrap(),
+        [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 31))]
+    );
+    // Imported `hosts` alias target matches `subtag(mesl) && qname(suffix: dirvt.test)`.
+    assert_eq!(
+        registry
+            .resolve_node_host(id_transit, "transit.911.test")
+            .await
+            .unwrap(),
+        [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 31))]
+    );
+    // Imported `hosts` alias target without matching `subtag()` uses imported `nameserver`.
+    assert_eq!(
+        registry
+            .resolve_node_host(id_imp, "imp-only.911.test")
+            .await
+            .unwrap(),
+        [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 32))]
+    );
+    // Imported `hosts` static IP honors `ipv6: false`.
+    assert_eq!(
+        registry
+            .resolve_node_host(id_static, "static-ip.911.test")
+            .await
+            .unwrap(),
+        [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 35))]
+    );
+
+    assert_eq!(
+        *subtag_srv.requests.lock(),
+        [
+            "override.911.test",
+            "override.911.test",
+            "token.dirvt.test",
+            "token.dirvt.test",
+        ]
+    );
+    assert_eq!(*imported_srv.requests.lock(), ["other.imported.test"]);
+    assert!(bootstrap_srv.requests.lock().is_empty());
+
+    resources.close().await;
+}

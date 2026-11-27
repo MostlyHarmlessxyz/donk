@@ -117,3 +117,63 @@ async fn stored_dns_is_last_accepted_body_and_reparses_with_current_import_optio
     assert!(restored.accepted_dns_source.is_some());
     assert!(restored.imported_dns.is_none());
 }
+
+#[test]
+fn clash_top_level_hosts_and_self_listen_proxy_server_import_together() {
+    let subscription = Subscription {
+        import_dns: true,
+        ..Default::default()
+    };
+    let clash_body = format!(
+        "{NODES}\
+dns:\n  listen: '0.0.0.0:7874'\n  use-hosts: true\n  nameserver: ['https://dns.provider.test:39933/api-query']\n  proxy-server-nameserver: ['udp://127.0.0.1:7874']\n\
+hosts:\n  'node.example': 'aliased.dirvt.test'\n"
+    );
+    let parsed =
+        parse_subscription_body_with_diagnostics(&subscription, &clash_body, &mut Vec::new())
+            .unwrap();
+    let imported = parsed.imported_dns.unwrap();
+    assert_eq!(
+        imported.resolve_host("node.example"),
+        Some(
+            honk_config::subscription::dns::SubscriptionHostTarget::Alias(
+                "aliased.dirvt.test".into()
+            )
+        )
+    );
+    assert_eq!(
+        imported.select("aliased.dirvt.test").unwrap()[0].address,
+        "dns.provider.test:39933/api-query"
+    );
+
+    let hosts_only = format!("{NODES}hosts:\n  'node.example': '192.0.2.44'\n");
+    let parsed_hosts_only =
+        parse_subscription_body_with_diagnostics(&subscription, &hosts_only, &mut Vec::new())
+            .unwrap();
+    assert!(parsed_hosts_only.accepted_dns_source.is_some());
+    assert_eq!(
+        parsed_hosts_only
+            .imported_dns
+            .unwrap()
+            .resolve_host("node.example"),
+        Some(
+            honk_config::subscription::dns::SubscriptionHostTarget::Addresses(vec![
+                "192.0.2.44".parse().unwrap()
+            ])
+        )
+    );
+
+    let disabled_hosts = format!(
+        "{NODES}dns:\n  use-hosts: false\n  nameserver: ['https://dns.provider.test/dns-query']\nhosts:\n  'node.example': 'bad..alias'\n"
+    );
+    let parsed_disabled =
+        parse_subscription_body_with_diagnostics(&subscription, &disabled_hosts, &mut Vec::new())
+            .unwrap();
+    assert!(
+        parsed_disabled
+            .imported_dns
+            .unwrap()
+            .resolve_host("node.example")
+            .is_none()
+    );
+}
