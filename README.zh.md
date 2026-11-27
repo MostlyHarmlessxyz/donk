@@ -1,10 +1,10 @@
 <div align="center">
 
-# honk
+# donk
 
-**用 Rust 编写的实验性 Linux 透明代理引擎。**
+**用 Rust 编写的自维护 Linux 透明代理引擎（分叉自 [daeuniverse/honk](https://github.com/daeuniverse/honk)）。**
 
-**[文档](https://daeuniverse.org/zh-CN/honk/)** / **[网页界面示范](https://demo.daeuniverse.org/)** / **[下载](https://github.com/daeuniverse/honk/releases)**
+**[文档](https://daeuniverse.org/zh-CN/honk/)** / **[网页界面示范](https://demo.daeuniverse.org/)** / **[上游下载](https://github.com/daeuniverse/honk/releases)**
 
 [English](README.md) / 简体中文
 

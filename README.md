@@ -1,10 +1,10 @@
 <div align="center">
 
-# honk
+# donk
 
-**An experimental transparent-proxy engine for Linux, written in Rust.**
+**Self-maintained Linux transparent-proxy engine in Rust (fork of [daeuniverse/honk](https://github.com/daeuniverse/honk)).**
 
-**[Documentation](https://daeuniverse.org/honk/)** / **[Web UI demo](https://demo.daeuniverse.org/)** / **[Releases](https://github.com/daeuniverse/honk/releases)**
+**[Documentation](https://daeuniverse.org/honk/)** / **[Web UI demo](https://demo.daeuniverse.org/)** / **[Upstream releases](https://github.com/daeuniverse/honk/releases)**
 
 English / [简体中文](README.zh.md)
 
