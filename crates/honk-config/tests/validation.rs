@@ -317,6 +317,145 @@ mod check_targets {
             assert!(decode_http_check_target(input, false).is_err(), "{input:?}");
         }
     }
+
+    #[test]
+    fn group_check_assertions_parse_roundtrip_and_validate() {
+        use honk_config::check::{
+            GroupCheckSpec, StatusCodeSpec, normalize_http_check_method,
+            validate_check_reject_location,
+        };
+
+        let spec = StatusCodeSpec::parse("200, 204, 301-302").unwrap();
+        assert_eq!(spec.canonical(), "200,204,301-302");
+        assert!(spec.matches(200));
+        assert!(spec.matches(204));
+        assert!(spec.matches(301));
+        assert!(spec.matches(302));
+        assert!(!spec.matches(303));
+        for bad in ["", "200,", "99", "600", "302-200", "200-abc", "20", "2000"] {
+            assert!(StatusCodeSpec::parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(normalize_http_check_method("get").unwrap(), "GET");
+        assert_eq!(normalize_http_check_method(" head ").unwrap(), "HEAD");
+        for bad in ["", "   ", "GET /", "A".repeat(17).as_str()] {
+            assert!(normalize_http_check_method(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            validate_check_reject_location("pref=hkredirect").unwrap(),
+            "pref=hkredirect"
+        );
+        assert!(validate_check_reject_location("").is_err());
+        assert!(validate_check_reject_location("bad\r\nheader").is_err());
+        assert!(validate_check_reject_location(&"x".repeat(257)).is_err());
+
+        let dae = r#"
+group {
+    google_clean {
+        policy: min_moving_avg
+        check_url: 'https://www.google.com/'
+        check_http_method: get
+        check_expect_status: '200, 204'
+        check_reject_location: 'pref=hkredirect'
+    }
+    plain {
+        policy: urltest
+        check_url: 'https://www.gstatic.com/generate_204'
+    }
+}
+"#;
+        let config = parse_dae_config_with_detailed_diagnostics(dae, &mut Vec::new()).unwrap();
+        config.validate_detailed().unwrap();
+        let g = &config.groups[0];
+        assert_eq!(g.check_http_method.as_deref(), Some("GET"));
+        assert_eq!(g.check_expect_status.as_deref(), Some("200,204"));
+        assert_eq!(g.check_reject_location.as_deref(), Some("pref=hkredirect"));
+        assert_eq!(
+            g.check_spec(),
+            Some(GroupCheckSpec {
+                url: "https://www.google.com/".into(),
+                http_method: Some("GET".into()),
+                expect_status: Some("200,204".into()),
+                reject_location: Some("pref=hkredirect".into()),
+            })
+        );
+        assert!(g.check_spec().unwrap().has_assertions());
+        assert!(!config.groups[1].check_spec().unwrap().has_assertions());
+
+        // Plain group omits the new optional keys during serialization.
+        let serialized = serde_json::to_value(&config).unwrap();
+        let plain_obj = serialized["groups"][1].as_object().unwrap();
+        assert!(!plain_obj.contains_key("check_http_method"));
+        assert!(!plain_obj.contains_key("check_expect_status"));
+        assert!(!plain_obj.contains_key("check_reject_location"));
+
+        // Structured JSON/YAML/TOML round-trips preserve the new fields.
+        for restored in [
+            serde_json::from_str::<Config>(&serde_json::to_string(&config).unwrap()).unwrap(),
+            serde_yaml::from_str::<Config>(&serde_yaml::to_string(&config).unwrap()).unwrap(),
+            toml::from_str::<Config>(&toml::to_string(&config).unwrap()).unwrap(),
+        ] {
+            restored.validate_detailed().unwrap();
+            assert_eq!(restored.groups[0].check_spec(), g.check_spec());
+        }
+    }
+
+    #[test]
+    fn group_check_assertions_reject_missing_url_and_bad_values() {
+        // Setting any check_* option without check_url fails validation.
+        for (field, line) in [
+            ("check_http_method", "check_http_method: GET"),
+            ("check_expect_status", "check_expect_status: '200'"),
+            (
+                "check_reject_location",
+                "check_reject_location: 'pref=hkredirect'",
+            ),
+        ] {
+            let dae = format!("group {{\n g {{\n  policy: urltest\n  {line}\n }}\n}}");
+            let config = parse_dae_config_with_detailed_diagnostics(&dae, &mut Vec::new()).unwrap();
+            let err = config.validate_detailed().unwrap_err();
+            assert_eq!(err.diagnostic.code, "invalid-config-value");
+            assert_eq!(
+                err.diagnostic.setting.to_string(),
+                format!("groups[1].{field}")
+            );
+        }
+
+        // Invalid syntax fails at parse with exact line/field.
+        for (field, bad_line) in [
+            ("check_http_method", "check_http_method: 'BAD METHOD'"),
+            ("check_expect_status", "check_expect_status: '302-200'"),
+            ("check_reject_location", "check_reject_location: ''"),
+        ] {
+            let dae = format!(
+                "group {{\n g {{\n  check_url: 'https://example.test/'\n  {bad_line}\n }}\n}}"
+            );
+            let err =
+                parse_dae_config_with_detailed_diagnostics(&dae, &mut Vec::new()).unwrap_err();
+            assert_eq!(err.diagnostic.code, "invalid-config-value");
+            assert_eq!(err.diagnostic.line, Some(4));
+            assert_eq!(
+                err.diagnostic.setting.to_string(),
+                format!("groups[1].{field}")
+            );
+        }
+
+        // Nested block rejected for the new scalar keys.
+        let nested = "group {\n g {\n  check_expect_status {\n   a: b\n  }\n }\n}";
+        let err = parse_dae_config_with_detailed_diagnostics(nested, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.diagnostic.setting.to_string(),
+            "groups[1].check_expect_status"
+        );
+
+        // Structured config rejects invalid check_* values without leaking payload.
+        let bad_json = r#"{"groups":[{"name":"g","check_url":"https://example.test/","check_expect_status":"999"}]}"#;
+        let config = Config::from_json_str(bad_json).unwrap();
+        let err = config.validate_detailed().unwrap_err();
+        assert_eq!(
+            err.diagnostic.setting.to_string(),
+            "groups[1].check_expect_status"
+        );
+    }
 }
 
 mod node_collection_admission {

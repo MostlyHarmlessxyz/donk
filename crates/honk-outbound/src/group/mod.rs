@@ -844,11 +844,12 @@ impl GroupManager {
                 None => Vec::new(),
             };
         }
+        let check_spec = group.check_spec();
         let ordered = self.order_by_latency(
             candidates,
             SelectionNetwork::Udp,
             ipver,
-            group.check_url.as_deref(),
+            check_spec.as_ref(),
         );
         ordered.into_iter().take(limit).map(|c| c.node).collect()
     }

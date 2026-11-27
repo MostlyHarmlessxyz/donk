@@ -77,6 +77,7 @@ impl GroupManager {
         ancestors: &[&str],
         rules: score::selection::ScoreSelectionRules<'_>,
     ) -> Vec<Candidate<'a>> {
+        let check_spec = group.check_spec();
         if rules.routes && self.has_exits() {
             // Children already checked the complete path with these ancestors.
             let udp = domain != ProbeDomain::Tcp;
@@ -104,6 +105,18 @@ impl GroupManager {
                 eligible
             });
             if udp {
+                if let Some(spec) = check_spec.as_ref().filter(|spec| spec.has_assertions())
+                    && let Some(alive) = &self.alive_set
+                {
+                    candidates.retain(|c| {
+                        let eligible = c.node.protocol() == honk_config::types::NodeProtocol::Block
+                            || !alive.is_assertion_excluded_for_spec(c.tag(), spec);
+                        if !eligible {
+                            observation::candidate(c, false, "check_assertion_failed");
+                        }
+                        eligible
+                    });
+                }
                 return candidates;
             }
         } else {
@@ -116,10 +129,10 @@ impl GroupManager {
             );
         }
         if domain == ProbeDomain::Tcp
-            && let Some(url) = group.check_url.as_deref()
+            && let Some(spec) = check_spec.as_ref()
             && let Some(alive) = &self.alive_set
         {
-            // Per-URL state is keyed by member TAG (sing-box RealTag
+            // Per-spec state is keyed by member TAG (sing-box RealTag
             // semantics): a sub-group is ranked as a unit — the probe
             // dialed its current pick and recorded the result under the
             // sub-group's tag, so a sub-pick change re-evaluates with the
@@ -128,25 +141,40 @@ impl GroupManager {
                 .into_iter()
                 .filter(|c| {
                     let eligible = c.node.protocol() == honk_config::types::NodeProtocol::Block
-                        || alive.is_alive_for_url(c.tag(), url);
-                    observation::candidate(
-                        c,
-                        eligible,
-                        if eligible {
-                            "eligible"
-                        } else {
-                            "custom_url_unavailable"
-                        },
-                    );
+                        || alive.is_alive_for_spec(c.tag(), spec);
+                    let reason = if eligible {
+                        "eligible"
+                    } else if alive.is_assertion_excluded_for_spec(c.tag(), spec) {
+                        "check_assertion_failed"
+                    } else {
+                        "custom_url_unavailable"
+                    };
+                    observation::candidate(c, eligible, reason);
                     eligible
                 })
                 .collect();
         }
+        let udp_assertion = (domain != ProbeDomain::Tcp)
+            .then_some(check_spec.as_ref())
+            .flatten()
+            .filter(|spec| spec.has_assertions());
         candidates
             .into_iter()
             .filter(|c| {
-                let eligible = c.node.protocol() == honk_config::types::NodeProtocol::Block
-                    || self.is_node_selectable_for_domain(c.node.id, domain, ipver);
+                if c.node.protocol() == honk_config::types::NodeProtocol::Block {
+                    observation::candidate(c, true, "eligible");
+                    return true;
+                }
+                if let Some(spec) = udp_assertion
+                    && self
+                        .alive_set
+                        .as_ref()
+                        .is_some_and(|alive| alive.is_assertion_excluded_for_spec(c.tag(), spec))
+                {
+                    observation::candidate(c, false, "check_assertion_failed");
+                    return false;
+                }
+                let eligible = self.is_node_selectable_for_domain(c.node.id, domain, ipver);
                 observation::candidate(
                     c,
                     eligible,
@@ -169,21 +197,49 @@ impl GroupManager {
         group: &Group,
         rules: score::selection::ScoreSelectionRules<'_>,
     ) -> Result<(), &'static str> {
+        let check_spec = group.check_spec();
         if rules.routes && self.has_exits() && domain != ProbeDomain::Tcp {
+            if candidate.node.protocol() != honk_config::types::NodeProtocol::Block
+                && let Some(spec) = check_spec.as_ref().filter(|spec| spec.has_assertions())
+                && self.alive_set.as_ref().is_some_and(|alive| {
+                    alive.is_assertion_excluded_for_spec(candidate.tag(), spec)
+                })
+            {
+                return Err("check_assertion_failed");
+            }
             return Ok(());
         }
         if domain == ProbeDomain::Tcp
-            && let Some(url) = group.check_url.as_deref()
+            && let Some(spec) = check_spec.as_ref()
             && let Some(alive) = &self.alive_set
         {
-            return (candidate.node.protocol() == honk_config::types::NodeProtocol::Block
-                || alive.is_alive_for_url(candidate.tag(), url))
-            .then_some(())
-            .ok_or("custom_url_unavailable");
+            if candidate.node.protocol() == honk_config::types::NodeProtocol::Block
+                || alive.is_alive_for_spec(candidate.tag(), spec)
+            {
+                return Ok(());
+            }
+            return Err(
+                if alive.is_assertion_excluded_for_spec(candidate.tag(), spec) {
+                    "check_assertion_failed"
+                } else {
+                    "custom_url_unavailable"
+                },
+            );
         }
-        (candidate.node.protocol() == honk_config::types::NodeProtocol::Block
-            || self.is_node_selectable_for_domain(candidate.node.id, domain, ipver))
-        .then_some(())
-        .ok_or("capability_or_health_unavailable")
+        if candidate.node.protocol() == honk_config::types::NodeProtocol::Block {
+            return Ok(());
+        }
+        if domain != ProbeDomain::Tcp
+            && let Some(spec) = check_spec.as_ref().filter(|spec| spec.has_assertions())
+            && self
+                .alive_set
+                .as_ref()
+                .is_some_and(|alive| alive.is_assertion_excluded_for_spec(candidate.tag(), spec))
+        {
+            return Err("check_assertion_failed");
+        }
+        self.is_node_selectable_for_domain(candidate.node.id, domain, ipver)
+            .then_some(())
+            .ok_or("capability_or_health_unavailable")
     }
 }

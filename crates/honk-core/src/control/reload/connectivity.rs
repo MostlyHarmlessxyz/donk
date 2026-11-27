@@ -160,24 +160,21 @@ pub(in crate::control) fn idle_group_registrations(
         .collect()
 }
 
-/// Build `(group name, check_url)` for every group with a custom
-/// `check_url` (sing-box urltest `url` option) — the input to
-/// [`AliveDialerSet::sync_group_check_urls`]. Selector groups are
+/// Build `(group name, GroupCheckSpec)` for every group with a custom
+/// `check_url` (plus optional method / response assertions) — the input to
+/// [`AliveDialerSet::sync_group_check_specs`]. Selector groups are
 /// excluded (their check_url is ignored, sing-box parity). Members are
 /// resolved dynamically each probe cycle through the group manager (the
 /// url member resolver installed in `ControlPlane`), so sub-group picks
 /// never go stale here.
-pub(in crate::control) fn group_check_url_registrations(config: &Config) -> Vec<(String, String)> {
+pub(in crate::control) fn group_check_url_registrations(
+    config: &Config,
+) -> Vec<(String, honk_config::check::GroupCheckSpec)> {
     config
         .groups
         .iter()
-        .filter(|g| g.policy != GroupPolicy::Selector && g.check_url.is_some())
-        .map(|group| {
-            (
-                group.name.clone(),
-                group.check_url.clone().unwrap_or_default(),
-            )
-        })
+        .filter(|g| g.policy != GroupPolicy::Selector)
+        .filter_map(|group| group.check_spec().map(|spec| (group.name.clone(), spec)))
         .collect()
 }
 
@@ -188,10 +185,10 @@ pub(in crate::control) fn publish_group_probe_state(
     alive_set: &AliveDialerSet,
     group_manager: &GroupManager,
     idle_groups: &[honk_outbound::alive::IdleGroupRegistration],
-    check_urls: &[(String, String)],
+    check_urls: &[(String, honk_config::check::GroupCheckSpec)],
 ) -> honk_outbound::group::SelectedProbeWake {
     alive_set.sync_idle_groups(idle_groups);
-    alive_set.sync_group_check_urls(check_urls);
+    alive_set.sync_group_check_specs(check_urls);
     group_manager.stage_selected_probe_wake()
 }
 

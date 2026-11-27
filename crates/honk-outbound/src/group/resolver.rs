@@ -485,6 +485,13 @@ impl GroupManager {
                     .first_leaf(group, &mut Vec::new(), 0, true, selector)
                     .is_some_and(|selected| selected.id == node.id) =>
             {
+                if let Some(spec) = group.check_spec().filter(|spec| spec.has_assertions())
+                    && self.alive_set.as_ref().is_some_and(|alive| {
+                        alive.is_assertion_excluded_for_spec(&node.name, &spec)
+                    })
+                {
+                    return None;
+                }
                 self.warn_selector_last_resort(group, &node.name, effects);
                 Some(*node)
             }

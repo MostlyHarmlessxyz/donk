@@ -472,3 +472,88 @@ async fn native_h2_cancellation_drops_stalled_driver_inline() {
     peer.abort();
     let _ = peer.await;
 }
+
+#[tokio::test]
+async fn h2_assertion_rejects_cn_redirect_and_disables_warm_fallback() {
+    let assertion = HttpProbeAssertion {
+        expect_status: Some(honk_config::check::StatusCodeSpec::parse("200").unwrap()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+
+    // HEAD 200 followed by GET 302 Location: ...pref=hkredirect... -> location_rejected
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.unwrap();
+        let (req1, mut resp1) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(req1.method(), http::Method::HEAD);
+        resp1
+            .send_response(
+                http::Response::builder().status(200).body(()).unwrap(),
+                true,
+            )
+            .unwrap();
+        let (req2, mut resp2) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(req2.method(), http::Method::GET);
+        resp2
+            .send_response(
+                http::Response::builder()
+                    .status(302)
+                    .header(
+                        http::header::LOCATION,
+                        "https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect&pval=yes",
+                    )
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        let _ = conn.accept().await;
+    });
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = http_probe_request("http://www.google.com/", "GET").unwrap();
+    let err = exchange_http2_with_assertion(
+        stream,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(assertion_failure(&err).unwrap().code, "location_rejected");
+    peer.abort();
+
+    // HEAD 200 followed by GET REFUSED_STREAM -> must NOT fall back to HEAD 200 when assertion set.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.unwrap();
+        let (_, mut resp1) = conn.accept().await.unwrap().unwrap();
+        resp1
+            .send_response(
+                http::Response::builder().status(200).body(()).unwrap(),
+                true,
+            )
+            .unwrap();
+        let (_, mut resp2) = conn.accept().await.unwrap().unwrap();
+        resp2.send_reset(h2::Reason::REFUSED_STREAM);
+        let _ = conn.accept().await;
+    });
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let err = exchange_http2_with_assertion(
+        stream,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    assert!(assertion_failure(&err).is_none());
+    peer.abort();
+}

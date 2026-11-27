@@ -39,6 +39,9 @@ group {
 | `final` | `null` | 组策略没有合格选择时使用的目标，见 [`final`](#final)。 |
 | `exit` | `null` | 实验性。在选中的路径末尾追加一个[支持隧道拨号的代理节点](./nodes.md#链式节点)。该跳不支持 VLESS 的 TCP 多路复用或按域名发现 ECH 配置。见[多跳 UDP 路径要求](#经出口的-udp)。显式 `block` 仍是终止动作。 |
 | `check_url` | `null` | 给非 Selector 策略用的按组 TCP 健康检查目标，见 [`check_url`](#check_url)。 |
+| `check_http_method` | `null` | 该组 `check_url` 探测使用的 HTTP 方法（`HEAD` 或 `GET`）；需同时配置 `check_url`，见 [`check_http_method`](#check_http_method)。 |
+| `check_expect_status` | `null` | `check_url` 探测期望的逗号分隔 HTTP 状态码或范围（如 `200`、`200-299`）；需同时配置 `check_url`，见 [`check_expect_status`](#check_expect_status)。 |
+| `check_reject_location` | `null` | 若 `check_url` 响应的任一 `Location` 头包含该子串（ASCII 不区分大小写）则拒绝；需同时配置 `check_url`，见 [`check_reject_location`](#check_reject_location)。 |
 | `tolerance` | `50` | URLTest 切换阈值，单位为毫秒，见 [`tolerance`](#tolerance)。 |
 | `idle_timeout` | `null` | 组连续多少秒没有被选用后暂停成员探测，见 [`idle_timeout`](#idle_timeout)。 |
 | `interrupt_connections` | `false` | 选择变化时关闭受影响的用户态传输，见 [`interrupt_connections`](#interrupt_connections)。 |
@@ -73,7 +76,7 @@ group {
 
 默认 `null`。
 
-不要在 Selector 上设置：honk 只记一条 warning，从不探测这个 URL。但 Selector 的 TCP 选择仍会读该 URL 的健康状态，未探测即视为健康，于是 TCP 健康检查不再约束该组。该 key 不影响 UDP。
+不要在 Selector 上设置：honk 只记一条 warning，从不探测这个 URL。但 Selector 的 TCP 选择仍会读该 URL 的健康状态，未探测即视为健康，于是 TCP 健康检查不再约束该组。未配置响应断言时，该 key 不影响 UDP。
 
 ```dae
 group {
@@ -81,6 +84,48 @@ group {
         filter: name('HK')
         policy: urltest
         check_url: 'https://probe.example:8443/check,192.0.2.10,2001:db8::10'
+    }
+}
+```
+
+### check_http_method
+
+该组 `check_url` 探测中实际测量请求使用的 HTTP 方法。
+
+接受 `HEAD` 和 `GET`（不区分 ASCII 大小写，规范化为大写）。未配置 `check_url` 却设置了 `check_http_method` 时，配置会被拒绝。默认 `null`，继承 `global.tcp_check_http_method`。
+
+首次连接预热仍使用 `HEAD` 并接受 `200..500` 的最终状态码。部分目标仅在 `GET` 请求下返回分区域重定向或状态码，此时可配合 `check_expect_status` 或 `check_reject_location` 使用 `check_http_method: GET`。
+
+### check_expect_status
+
+该组 `check_url` 探测期望匹配的 HTTP 状态码或闭区间范围。
+
+取值为逗号分隔的状态码（`100`–`599`）或升序范围（`lo-hi`），例如 `'200'` 或 `'200,204,300-399'`。未配置 `check_url` 或格式非法时，配置会被拒绝。默认 `null`，接受 `200..500`。
+
+### check_reject_location
+
+按 ASCII 不区分大小写匹配该组 `check_url` 探测响应中每个 `Location` 头的子串。
+
+取值不能为空、最多 256 字节，且不能包含 ASCII 控制字符（如 `CR`/`LF`/`NUL`）。未配置 `check_url` 时，配置会被拒绝。默认 `null`。
+
+当配置了 `check_expect_status` 或 `check_reject_location` 时：
+
+- 测量请求失败时，探测不再回退使用预热 `HEAD` 的样本。
+- 优先校验 `check_reject_location`，再校验 `check_expect_status`，对应失败原因为 `location_rejected` 或 `status_mismatch`。
+- 一旦确认断言失败，首次失败即立即在该 `(check_url, check_http_method, check_expect_status, check_reject_location)` 规格下排除该成员（无需连续三次失败），首次进入排除记一条 `WARN`（持续期间记 `DEBUG`），并同时阻止该成员在采用同一规格的组内参与 TCP 与 UDP 选路。
+- 节点的全局健康域及使用其他规格的代理组不受影响；单叶节点 TCP 最后尝试规则不会绕过断言排除；断言失败对 Score 探测反馈保持中性。
+- 连续两次探测通过后恢复资格（恢复时记一条 `INFO`）。
+- Clash `GET /proxies` 与 `GET /proxies/{name}` 在组对象的 `excluded.<member>.{reason, detail}` 中展示当前排除原因；原生 `GET /api/v1/groups` 在 `config.x-honk` 中展示已配置的断言项，并在 `runtime.health[].error` 中记录 `location_rejected` / `status_mismatch`。
+
+```dae
+group {
+    google-clean {
+        filter: name(keyword: 'US')
+        policy: score
+        check_url: 'https://www.google.com/'
+        check_http_method: GET
+        check_expect_status: '200'
+        check_reject_location: 'pref=hkredirect'
     }
 }
 ```
@@ -194,7 +239,7 @@ group {
 }
 ```
 
-TCP 按 TCP 探测延迟排序；设置了 `check_url` 时，按该组的 `check_url` 探测排序。UDP 先按数据 UDP 探测延迟排序，其次按 DNS UDP；没有 UDP 测量值的成员排在最后，不会借用它的 TCP 延迟。`check_url` 不影响 UDP。在任何成员产生 UDP 测量值之前，UDP 沿用该组的 TCP 选择。
+TCP 按 TCP 探测延迟排序；设置了 `check_url` 时，按该组的 `check_url` 探测排序。UDP 先按数据 UDP 探测延迟排序，其次按 DNS UDP；没有 UDP 测量值的成员排在最后，不会借用它的 TCP 延迟。普通 `check_url` 不影响 UDP，但因 `check_expect_status` 或 `check_reject_location` 断言失败被排除的成员，在该组内同时不参与 TCP 与 UDP 选择。在任何成员产生 UDP 测量值之前，UDP 沿用该组的 TCP 选择。
 
 选择缺失，或者选中的成员已不属于该组时，才回落到 `default` 或声明顺序里的第一个成员。选中的成员没有合格叶节点时，TCP 和 UDP 都不会改选兄弟成员：只能继续执行显式配置的 `final`，或下述针对同一叶节点的 TCP 最后尝试。选中的嵌套组仍执行自己的策略，因此 URLTest 可以在该子组内部挑另一个叶节点。
 
@@ -204,7 +249,7 @@ UDP 选择及 Score 比较要求路径合格且健康状态匹配。VMess 等仅
 
 不同节点共用同一个显示 tag 时，按名称指定的默认选择和 Clash 写入会在健康过滤之前，绑定组内声明顺序里第一个匹配成员的 `NodeId`。原生成员 ID 可以直接选中某个直接成员。健康状态不会把任何一个选择改到同名的健康节点上。按名称指定的 `final` 节点同样绑定配置里第一个匹配的声明，不会被健康的同名节点替换；选择和 `final` 节点的健康注册使用同一个身份。
 
-组只有一个叶节点、没有配置 `final`，而 TCP 健康状态排除了这个节点时，honk 仍可把它作为最后尝试，但当前 Selector 的选择路径必须能到达它。这不能绕过选中的空子组，也不表示回退到 `direct`。节点保持失活，直到真实流量或探测让它恢复；UDP 仍按正常规则排除失活成员。走到这种最后尝试时，honk 会记录限流 warning，每组每 60 秒一条。
+组只有一个叶节点、没有配置 `final`，而普通 TCP 健康状态（不含 `check_expect_status` / `check_reject_location` 断言排除）排除了这个节点时，honk 仍可把它作为最后尝试，但当前 Selector 的选择路径必须能到达它。这不能绕过选中的空子组，也不表示回退到 `direct`。节点保持失活，直到真实流量或探测让它恢复；UDP 仍按正常规则排除失活成员。走到这种最后尝试时，honk 会记录限流 warning，每组每 60 秒一条。
 
 每个已配置 Selector 的代理叶节点都保持热态。解析嵌套选择后，honk 会按叶节点协议保留可复用的多路复用 session、QUIC client 或一条到服务端的裸 TCP 连接；`direct` 与 `block` 不需要热资源。Selector 的固定预热跟随 TCP 选择，UDP 预热集使用 UDP 选择。
 
