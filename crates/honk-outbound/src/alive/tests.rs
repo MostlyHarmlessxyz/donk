@@ -4219,3 +4219,233 @@ async fn test_assertion_failure_excludes_immediately_isolated_and_recovers_with_
             .contains_key(&("us-13".into(), guarded_spec))
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn eager_assertion_group_probes_at_startup_reload_recovery_and_network_change_while_idle() {
+    use honk_config::check::GroupCheckSpec;
+
+    struct RoutingProber {
+        poisoned: Uuid,
+        still_poisoned: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<(Uuid, String, bool)>>>,
+    }
+
+    impl HttpProber for RoutingProber {
+        fn probe_http(
+            &self,
+            node_id: Uuid,
+            _: SocketAddr,
+            url: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.calls.lock().push((node_id, url.to_owned(), false));
+            Box::pin(async { HttpProbeResult::WarmSuccess(Duration::from_millis(10)).into() })
+        }
+
+        fn probe_http_spec(
+            &self,
+            node_id: Uuid,
+            _: SocketAddr,
+            spec: &GroupCheckSpec,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.calls
+                .lock()
+                .push((node_id, spec.url.clone(), spec.has_assertions()));
+            let result = if spec.has_assertions()
+                && node_id == self.poisoned
+                && self.still_poisoned.load(Ordering::Acquire)
+            {
+                HttpProbeResult::AssertionFailure {
+                    code: "location_rejected",
+                    detail: "HTTP 302 Location matched 'pref=hkredirect'".into(),
+                }
+            } else {
+                HttpProbeResult::WarmSuccess(Duration::from_millis(12))
+            };
+            Box::pin(async move { result.into() })
+        }
+    }
+
+    let set = Arc::new(AliveDialerSet::new());
+    let poisoned = id(101);
+    let clean = id(102);
+    let added_later = id(103);
+    let plain_node = id(104);
+    for (nid, name) in [
+        (poisoned, "us-poison"),
+        (clean, "us-clean"),
+        (added_later, "us-new"),
+        (plain_node, "plain-only"),
+    ] {
+        set.register_node(nid, name.into(), Some("198.51.100.1:443".into()));
+    }
+    let google_url = "http://127.0.0.1:80/google";
+    let plain_url = "http://127.0.0.1:80/plain";
+    let guarded_spec = GroupCheckSpec {
+        url: google_url.into(),
+        http_method: Some("GET".into()),
+        expect_status: Some("200".into()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+    let plain_spec = GroupCheckSpec::plain(plain_url);
+
+    // Both groups start completely idle (guarded even has idle_timeout: 0).
+    set.sync_idle_groups(&[
+        idle_reg(
+            "google",
+            vec![poisoned, clean],
+            Some(Duration::ZERO),
+            IdleGroupKind::Automatic,
+        ),
+        idle_reg(
+            "plain",
+            vec![plain_node],
+            Some(Duration::from_secs(3600)),
+            IdleGroupKind::Automatic,
+        ),
+    ]);
+    set.sync_group_check_specs(&[
+        ("google".into(), guarded_spec.clone()),
+        ("plain".into(), plain_spec.clone()),
+    ]);
+
+    let members_state = Arc::new(Mutex::new(vec![
+        ("us-poison", poisoned),
+        ("us-clean", clean),
+    ]));
+    let members_bg = Arc::clone(&members_state);
+    set.set_url_member_resolver(Some(Arc::new(move |group| match group {
+        "google" => members_bg
+            .lock()
+            .iter()
+            .map(|(tag, leaf)| UrlProbeMember {
+                tag: (*tag).into(),
+                leaf: *leaf,
+                native: None,
+            })
+            .collect(),
+        "plain" => vec![UrlProbeMember {
+            tag: "plain-only".into(),
+            leaf: plain_node,
+            native: None,
+        }],
+        _ => Vec::new(),
+    })));
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let still_poisoned = Arc::new(AtomicBool::new(true));
+    set.set_http_probe(
+        Arc::new(RoutingProber {
+            poisoned,
+            still_poisoned: Arc::clone(&still_poisoned),
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1:1/global".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    // Startup: health loop eagerly probes the idle assertion group immediately
+    // (before the 3600s periodic interval) while keeping the plain idle group silent.
+    let loop_task = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        4,
+    );
+    for _ in 0..20 {
+        if set.is_assertion_excluded_for_spec("us-poison", &guarded_spec)
+            && set.has_spec_state("us-clean", &guarded_spec)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(set.is_group_idle("google"));
+    assert!(set.is_assertion_excluded_for_spec("us-poison", &guarded_spec));
+    assert!(set.is_alive_for_spec("us-clean", &guarded_spec));
+    assert!(
+        !calls.lock().iter().any(|(_, u, _)| u == plain_url),
+        "idle plain check_url group must remain suspended"
+    );
+
+    // Already-probed assertion group stays quiet on a NOOP wake check.
+    calls.lock().clear();
+    set.wake_unprobed_assertion_groups();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        calls.lock().is_empty(),
+        "wake_unprobed_assertion_groups must not re-probe when all members already have state"
+    );
+
+    // Reload/refresh adding a new unprobed member wakes the idle assertion group immediately.
+    members_state.lock().push(("us-new", added_later));
+    set.wake_unprobed_assertion_groups();
+    for _ in 0..20 {
+        if set.has_spec_state("us-new", &guarded_spec) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(set.has_spec_state("us-new", &guarded_spec));
+    assert!(set.is_alive_for_spec("us-new", &guarded_spec));
+
+    // Periodic cycle probes the idle assertion group while skipping the idle plain group.
+    calls.lock().clear();
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+        .await;
+    assert!(
+        calls
+            .lock()
+            .iter()
+            .any(|(nid, _, asserted)| *nid == clean && *asserted),
+        "periodic cycle must probe idle assertion group"
+    );
+    assert!(
+        !calls.lock().iter().any(|(_, u, _)| u == plain_url),
+        "periodic cycle must still skip idle plain check_url group"
+    );
+
+    // Recovery cycle probes the excluded member of the idle assertion group once backoff clears.
+    still_poisoned.store(false, Ordering::Release);
+    for expected_alive in [false, true] {
+        set.url_states
+            .write()
+            .get_mut(&("us-poison".into(), guarded_spec.clone()))
+            .unwrap()
+            .cooldown_until = Instant::now();
+        set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+            .await;
+        assert_eq!(
+            set.is_alive_for_spec("us-poison", &guarded_spec),
+            expected_alive
+        );
+    }
+
+    // Network change wakes an idle assertion group even when all members are currently alive.
+    calls.lock().clear();
+    set.notify_network_change();
+    for _ in 0..20 {
+        if calls
+            .lock()
+            .iter()
+            .any(|(nid, _, asserted)| *nid == clean && *asserted)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        calls
+            .lock()
+            .iter()
+            .any(|(nid, _, asserted)| *nid == clean && *asserted),
+        "network change must wake idle assertion group even with all members alive"
+    );
+    assert!(!calls.lock().iter().any(|(_, u, _)| u == plain_url));
+
+    set.shutdown_health_checks().await.unwrap();
+    loop_task.await.unwrap();
+}

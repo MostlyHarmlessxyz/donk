@@ -299,6 +299,7 @@ pub async fn urltest_node_with_assertion(
         runtime,
         handler,
         &request,
+        None,
         assertion,
         timeout,
         &ProbeCancellation::default(),
@@ -311,6 +312,7 @@ async fn urltest_request_impl(
     runtime: &Arc<crate::runtime::NodeRuntime>,
     handler: &dyn TcpOutbound,
     request: &http::Request<()>,
+    explicit_addr: Option<SocketAddr>,
     assertion: Option<&HttpProbeAssertion>,
     timeout: Duration,
     cancel: &ProbeCancellation,
@@ -319,9 +321,14 @@ async fn urltest_request_impl(
     let target = request_target(request)?;
     let host = target.host();
     let port = target.port();
-    let addr = cancel
-        .scope_resolution(resolve_urltest_address(host, port))
-        .await?;
+    let addr = match explicit_addr {
+        Some(addr) => addr,
+        None => {
+            cancel
+                .scope_resolution(resolve_urltest_address(host, port))
+                .await?
+        }
+    };
     measure_http_probe_with_assertion(
         runtime,
         handler,
@@ -478,8 +485,39 @@ async fn urltest_node_in_generation_impl(
     if cancel.is_cancelled() {
         return Err(crate::proxy::PacketRejection::Cancelled.into());
     }
-    let timeout = urltest_timeout(timeout);
     let request = http_probe_request(url, "")?;
+    urltest_node_in_generation_request(
+        generation,
+        node,
+        handler,
+        warmable,
+        &request,
+        None,
+        None,
+        timeout,
+        group_manager,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn urltest_node_in_generation_request(
+    generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
+    node: &Node,
+    handler: &dyn TcpOutbound,
+    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    request: &http::Request<()>,
+    explicit_addr: Option<SocketAddr>,
+    assertion: Option<&HttpProbeAssertion>,
+    timeout: Duration,
+    group_manager: Option<&GroupManager>,
+    cancel: ProbeCancellation,
+) -> anyhow::Result<ProbeMeasurement> {
+    if cancel.is_cancelled() {
+        return Err(crate::proxy::PacketRejection::Cancelled.into());
+    }
+    let timeout = urltest_timeout(timeout);
     let (runtime, guard) =
         try_probe_runtime(generation, node, crate::proxy::WarmRequirement::Session)?;
     let warm_feedback = if runtime.is_warm_or_stateless_for(crate::proxy::WarmRequirement::Session)
@@ -504,7 +542,16 @@ async fn urltest_node_in_generation_impl(
             node.id,
             Box::pin(async {
                 warm_http_probe(&runtime, warmable, timeout, timeout, warm_feedback).await?;
-                urltest_request_impl(&runtime, handler, &request, None, timeout, &cancel).await
+                urltest_request_impl(
+                    &runtime,
+                    handler,
+                    request,
+                    explicit_addr,
+                    assertion,
+                    timeout,
+                    &cancel,
+                )
+                .await
             }),
         )))
         .await
@@ -802,6 +849,60 @@ pub async fn urltest_group_with_feedback(
     .await
 }
 
+/// Like [`urltest_group_with_feedback`], using a group's configured
+/// [`honk_config::check::GroupCheckSpec`] (health URL + literal fallback IPs,
+/// HTTP method, and response assertions).
+#[allow(clippy::too_many_arguments)]
+pub async fn urltest_group_with_spec(
+    members: &[(&Node, ProbeTicket)],
+    generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
+    published: &SharedRuntimeRegistry,
+    registry: &Arc<ProxyRegistry>,
+    alive_set: &Arc<AliveDialerSet>,
+    spec: &honk_config::check::GroupCheckSpec,
+    default_method: &str,
+    timeout: Duration,
+    group_manager: Arc<GroupManager>,
+    cancel: ProbeCancellation,
+) -> Vec<(String, anyhow::Result<Duration>)> {
+    let method = spec.http_method.as_deref().unwrap_or(default_method);
+    let prepared = (|| -> anyhow::Result<_> {
+        let target =
+            decode_health_http_target(&spec.url).map_err(|_| anyhow!("invalid HTTP probe URL"))?;
+        let literal_addr = AliveDialerSet::parse_check_literals(&spec.url, target.port())
+            .into_iter()
+            .next();
+        let request = build_http_probe_request(&target, probe_method(method)?)?;
+        let assertion = HttpProbeAssertion::from_spec(spec)?;
+        Ok((request, literal_addr, assertion))
+    })();
+    match prepared {
+        Ok((request, explicit_addr, assertion)) => {
+            urltest_group_with_request(
+                members,
+                generation,
+                published,
+                registry,
+                alive_set,
+                request,
+                explicit_addr,
+                assertion,
+                timeout,
+                Some(group_manager),
+                cancel,
+            )
+            .await
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            members
+                .iter()
+                .map(|(node, _)| (node.name.clone(), Err(anyhow!("{message}"))))
+                .collect()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn urltest_group_impl(
     members: &[(&Node, ProbeTicket)],
@@ -814,9 +915,50 @@ async fn urltest_group_impl(
     group_manager: Option<Arc<GroupManager>>,
     cancel: ProbeCancellation,
 ) -> Vec<(String, anyhow::Result<Duration>)> {
+    let request = match http_probe_request(url, "") {
+        Ok(request) => request,
+        Err(error) => {
+            let message = format!("{error:#}");
+            return members
+                .iter()
+                .map(|(node, _)| (node.name.clone(), Err(anyhow!("{message}"))))
+                .collect();
+        }
+    };
+    urltest_group_with_request(
+        members,
+        generation,
+        published,
+        registry,
+        alive_set,
+        request,
+        None,
+        None,
+        timeout,
+        group_manager,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn urltest_group_with_request(
+    members: &[(&Node, ProbeTicket)],
+    generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
+    published: &SharedRuntimeRegistry,
+    registry: &Arc<ProxyRegistry>,
+    alive_set: &Arc<AliveDialerSet>,
+    request: http::Request<()>,
+    explicit_addr: Option<SocketAddr>,
+    assertion: Option<HttpProbeAssertion>,
+    timeout: Duration,
+    group_manager: Option<Arc<GroupManager>>,
+    cancel: ProbeCancellation,
+) -> Vec<(String, anyhow::Result<Duration>)> {
     let timeout = urltest_timeout(timeout);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(URLTEST_MAX_CONCURRENT));
-    let url = url.to_string();
+    let request = Arc::new(request);
+    let assertion = assertion.map(Arc::new);
     let mut join_set = tokio::task::JoinSet::new();
     for (node, ticket) in members {
         let node = (*node).clone();
@@ -825,7 +967,8 @@ async fn urltest_group_impl(
         let published = Arc::clone(published);
         let registry = registry.clone();
         let alive_set = alive_set.clone();
-        let url = url.clone();
+        let request = Arc::clone(&request);
+        let assertion = assertion.clone();
         let permit = semaphore.clone();
         let group_manager = group_manager.clone();
         let cancel = cancel.clone();
@@ -838,12 +981,14 @@ async fn urltest_group_impl(
             };
             let result = match registry.find(node.protocol()) {
                 Some(entry) => {
-                    urltest_node_in_generation_impl(
+                    urltest_node_in_generation_request(
                         &generation,
                         &node,
                         entry.tcp.as_ref(),
                         entry.warmable.as_deref(),
-                        &url,
+                        &request,
+                        explicit_addr,
+                        assertion.as_deref(),
                         timeout,
                         group_manager.as_deref(),
                         cancel,

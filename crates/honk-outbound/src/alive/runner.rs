@@ -439,7 +439,7 @@ impl AliveDialerSet {
             {
                 continue;
             }
-            let idle = self.is_group_idle(&group);
+            let idle = self.is_custom_url_group_idle(&group, &spec);
             let all_dead = !members
                 .iter()
                 .any(|member| self.is_alive_for_spec(&member.tag, &spec));
@@ -507,7 +507,7 @@ impl AliveDialerSet {
             if !members.iter().any(|member| member.leaf == node_id) {
                 continue;
             }
-            let idle = self.is_group_idle(&group);
+            let idle = self.is_custom_url_group_idle(&group, &spec);
             let all_dead = !members
                 .iter()
                 .any(|member| self.is_alive_for_spec(&member.tag, &spec));
@@ -565,7 +565,7 @@ impl AliveDialerSet {
         if members.is_empty() || cancel.is_cancelled() {
             return;
         }
-        let idle = self.is_group_idle(group);
+        let idle = self.is_custom_url_group_idle(group, &spec);
         let all_dead = !members
             .iter()
             .any(|member| self.is_alive_for_spec(&member.tag, &spec));
@@ -685,7 +685,7 @@ impl AliveDialerSet {
         // so nested groups rank correctly even as sub-picks change.
         let native_epoch = self.health_epoch();
         for (group, spec) in self.group_check_specs() {
-            let idle = self.is_group_idle(&group);
+            let idle = self.is_custom_url_group_idle(&group, &spec);
             let pinned = idle.then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 tracing::trace!(
@@ -775,6 +775,7 @@ impl AliveDialerSet {
                 recovery_interval,
             );
             recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            this.wake_unprobed_assertion_groups();
             loop {
                 if *mode.borrow_and_update() != HealthMode::Running {
                     while let Some(result) = emergency_workers.join_next().await {
