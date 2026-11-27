@@ -1628,3 +1628,171 @@ async fn proxy_http_prober_enforces_group_check_assertions_and_recovers() {
     assert!(plane.group_manager().read().select_node("google").is_some());
     server.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn control_plane_eagerly_probes_assertion_group_from_startup_and_reload_while_idle() {
+    use honk_config::group::{Group, GroupPolicy};
+    use honk_outbound::alive::ProbeCancellation;
+    use std::collections::HashSet;
+
+    struct NodeAwareAssertionProber {
+        poisoned: HashSet<uuid::Uuid>,
+        probed_urls: Arc<Mutex<Vec<(uuid::Uuid, String)>>>,
+    }
+
+    impl HttpProber for NodeAwareAssertionProber {
+        fn probe_http(
+            &self,
+            node_id: uuid::Uuid,
+            _: SocketAddr,
+            url: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.probed_urls.lock().push((node_id, url.to_owned()));
+            Box::pin(async { HttpProbeResult::WarmSuccess(Duration::from_millis(8)).into() })
+        }
+
+        fn probe_http_spec(
+            &self,
+            node_id: uuid::Uuid,
+            _: SocketAddr,
+            spec: &honk_config::check::GroupCheckSpec,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.probed_urls.lock().push((node_id, spec.url.clone()));
+            let result = if spec.has_assertions() && self.poisoned.contains(&node_id) {
+                HttpProbeResult::AssertionFailure {
+                    code: "location_rejected",
+                    detail: "HTTP 302 Location matched 'pref=hkredirect'".into(),
+                }
+            } else {
+                HttpProbeResult::WarmSuccess(Duration::from_millis(12))
+            };
+            Box::pin(async move { result.into() })
+        }
+    }
+
+    let a_poison = canonical_socks5("us-poison-a", "127.0.0.1", 2501, None);
+    let b_clean = canonical_socks5("us-clean-b", "127.0.0.1", 2502, None);
+    let c_poison = canonical_socks5("us-poison-c", "127.0.0.1", 2503, None);
+    let plain_node = canonical_socks5("plain-node", "127.0.0.1", 2504, None);
+    let google_url = "http://127.0.0.1:80/google";
+    let plain_url = "http://127.0.0.1:80/plain";
+
+    let build_config = |google_nodes: Vec<uuid::Uuid>| {
+        let mut config = Config::default();
+        config.global.nfqueue_enable = false;
+        config.ensure_builtin_nodes();
+        config.nodes.extend([
+            a_poison.clone(),
+            b_clean.clone(),
+            c_poison.clone(),
+            plain_node.clone(),
+        ]);
+        config.groups = vec![
+            Group {
+                name: "google".into(),
+                policy: GroupPolicy::Score,
+                nodes: google_nodes,
+                check_url: Some(google_url.into()),
+                check_http_method: Some("GET".into()),
+                check_expect_status: Some("200".into()),
+                check_reject_location: Some("pref=hkredirect".into()),
+                ..Default::default()
+            },
+            Group {
+                name: "plain".into(),
+                policy: GroupPolicy::URLTest,
+                nodes: vec![plain_node.id],
+                check_url: Some(plain_url.into()),
+                ..Default::default()
+            },
+        ];
+        config
+    };
+
+    let initial = build_config(vec![a_poison.id, b_clean.id]);
+    let google_spec = initial.groups[0].check_spec().unwrap();
+    let plane = control_plane(initial);
+    let probed_urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = Arc::new(NodeAwareAssertionProber {
+        poisoned: HashSet::from([a_poison.id, c_poison.id]),
+        probed_urls: Arc::clone(&probed_urls),
+    });
+    plane
+        .alive_set()
+        .set_http_probe(prober, "http://127.0.0.1:1/global".into(), "HEAD".into())
+        .await;
+
+    // Start the health loop with a long period and NO traffic selecting either group.
+    let loop_task = plane
+        .alive_set()
+        .spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(1));
+    for _ in 0..20 {
+        if plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-a", &google_spec)
+            && plane.alive_set().has_spec_state("us-clean-b", &google_spec)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(plane.alive_set().is_group_idle("google"));
+    assert!(
+        plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-a", &google_spec)
+    );
+    assert!(plane.alive_set().has_spec_state("us-clean-b", &google_spec));
+    assert!(
+        !probed_urls.lock().iter().any(|(_, url)| url == plain_url),
+        "idle plain check_url group must not probe eagerly at startup"
+    );
+
+    // Advance past the initial stagger jitter (<= 5s) so the next periodic tick
+    // is 3600s away while `google` remains completely idle.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    assert!(plane.alive_set().is_group_idle("google"));
+
+    // Reload adding a new poisoned node (`us-poison-c`) while keeping the same spec
+    // and keeping `google` idle: publish_group_probe_state + SelectedProbeWake::wake
+    // must immediately wake and probe `us-poison-c` before the 3600s periodic tick.
+    let reloaded = build_config(vec![c_poison.id, a_poison.id, b_clean.id]);
+    assert!(
+        plane
+            .reload_runtime_config(reloaded, Default::default())
+            .await
+    );
+    for _ in 0..20 {
+        if plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-c", &google_spec)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-c", &google_spec),
+        "reload adding a new member to an idle assertion group must wake eager probe"
+    );
+
+    // First selection ever after startup + reload must land on the clean member.
+    assert_eq!(
+        plane
+            .group_manager()
+            .read()
+            .select_node("google")
+            .map(|node| node.id),
+        Some(b_clean.id)
+    );
+
+    plane.alive_set().shutdown_health_checks().await.unwrap();
+    loop_task.await.unwrap();
+}

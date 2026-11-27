@@ -2663,3 +2663,226 @@ async fn test_proxies_expose_group_check_assertion_exclusions() {
     assert_eq!(all["proxies"]["google"]["excluded"], single["excluded"]);
     assert!(all["proxies"]["plain"].get("excluded").is_none());
 }
+
+#[tokio::test]
+async fn test_clash_group_delay_uses_group_check_spec_method_and_assertions() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    /// Minimal SOCKS5 server that accepts any CONNECT and serves HTTP directly on
+    /// the tunnel: `HEAD` -> 200 OK; `GET` -> 302 with `pref=hkredirect` if
+    /// `poisoned`, else 200 OK. Also records the requested Host header so we
+    /// verify the group's `check_url` was used instead of the query string `url`.
+    async fn spawn_socks5_http_mock(
+        poisoned: bool,
+    ) -> (
+        SocketAddr,
+        Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen_conn = Arc::clone(&seen_bg);
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 3];
+                    if stream.read_exact(&mut greeting).await.is_err() {
+                        return;
+                    }
+                    if stream.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut hdr = [0u8; 4];
+                    if stream.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    match hdr[3] {
+                        1 => {
+                            let mut buf = [0u8; 6];
+                            if stream.read_exact(&mut buf).await.is_err() {
+                                return;
+                            }
+                        }
+                        3 => {
+                            let mut len = [0u8; 1];
+                            if stream.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut buf = vec![0u8; usize::from(len[0]) + 2];
+                            if stream.read_exact(&mut buf).await.is_err() {
+                                return;
+                            }
+                        }
+                        4 => {
+                            let mut buf = [0u8; 18];
+                            if stream.read_exact(&mut buf).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                    if stream
+                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut req_line = String::new();
+                        let Ok(n) = reader.read_line(&mut req_line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let mut host = String::new();
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) if line == "\r\n" || line == "\n" => break,
+                                Ok(_) => {
+                                    if let Some(val) = line
+                                        .strip_prefix("host:")
+                                        .or_else(|| line.strip_prefix("Host:"))
+                                    {
+                                        host = val.trim().to_owned();
+                                    }
+                                }
+                            }
+                        }
+                        let method = req_line.split_whitespace().next().unwrap_or("").to_owned();
+                        seen_conn.lock().push((method.clone(), host));
+                        let response: &[u8] = if method == "HEAD" {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                        } else if poisoned {
+                            b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com.hk/url?pref=hkredirect\r\nContent-Length: 0\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                        };
+                        if reader.get_mut().write_all(response).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen, task)
+    }
+
+    let (poison_addr, poison_seen, poison_task) = spawn_socks5_http_mock(true).await;
+    let (clean_addr, clean_seen, clean_task) = spawn_socks5_http_mock(false).await;
+
+    let make_socks = |name: &str, addr: SocketAddr| {
+        let mut node = Node {
+            name: name.into(),
+            address: addr.to_string(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            outbound: honk_config::node::OutboundConfig::Socks5(Default::default()),
+            ..Default::default()
+        };
+        node.id = node.derive_id();
+        node
+    };
+    let poisoned = make_socks("us-poison", poison_addr);
+    let clean = make_socks("us-clean", clean_addr);
+
+    // Use a dae comma-separated literal IP so DNS is bypassed while Host stays google.test.
+    let google = Group {
+        name: "google".into(),
+        policy: GroupPolicy::Score,
+        nodes: vec![poisoned.id, clean.id],
+        check_url: Some("http://google.test/,127.0.0.1".into()),
+        check_http_method: Some("GET".into()),
+        check_expect_status: Some("200".into()),
+        check_reject_location: Some("pref=hkredirect".into()),
+        ..Default::default()
+    };
+    let app = spawn_app_with_config(
+        Config {
+            nodes: vec![poisoned.clone(), clean.clone()],
+            groups: vec![google],
+            ..Default::default()
+        },
+        "",
+        "",
+    )
+    .await;
+    let client = http_client();
+
+    // Dashboard passes a generic query url (`gstatic`); the endpoint must honor the
+    // group's configured check spec (Host: google.test, GET, 200, !pref=hkredirect).
+    let resp = client
+        .get(app.url("/group/google/delay?url=https://www.gstatic.com/generate_204&timeout=3000"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body.get("us-poison").is_none(),
+        "poisoned node failing group assertion must be omitted from group delay: {body}"
+    );
+    assert!(
+        body["us-clean"].as_u64().is_some(),
+        "clean node passing group assertion must report delay: {body}"
+    );
+    assert!(
+        clean_seen
+            .lock()
+            .iter()
+            .any(|(m, h)| m == "GET" && h == "google.test"),
+        "expected GET google.test, got {:?}",
+        *clean_seen.lock()
+    );
+    assert!(
+        poison_seen
+            .lock()
+            .iter()
+            .any(|(m, h)| m == "GET" && h == "google.test"),
+        "expected GET google.test on poisoned node, got {:?}",
+        *poison_seen.lock()
+    );
+    // Manual delay failure must not mark the node dead globally.
+    assert!(
+        app.state
+            .alive_set
+            .is_alive_for(poisoned.id, ProbeDomain::Tcp, IpVersion::V4)
+    );
+
+    // Selected-view `/proxies/google/delay`: first member is `us-poison` -> 503.
+    let selected_poison = client
+        .get(app.url("/proxies/google/delay?url=https://www.gstatic.com/generate_204&timeout=3000"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(selected_poison.status(), 503);
+
+    // Pin `us-clean` on `google` -> `/proxies/google/delay` returns 200 with delay.
+    app.state
+        .group_manager
+        .read()
+        .publish_override(
+            "google",
+            &honk_outbound::group::SelectorMember::Node(clean.id),
+            honk_outbound::group::SelectorNetworks::Both,
+        )
+        .unwrap()
+        .run_callbacks();
+    let selected_clean = client
+        .get(app.url("/proxies/google/delay?url=https://www.gstatic.com/generate_204&timeout=3000"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(selected_clean.status(), 200);
+    let body: serde_json::Value = selected_clean.json().await.unwrap();
+    assert!(body["delay"].as_u64().is_some());
+
+    poison_task.abort();
+    clean_task.abort();
+}
