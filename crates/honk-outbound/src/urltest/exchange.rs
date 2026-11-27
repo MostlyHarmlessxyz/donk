@@ -38,13 +38,34 @@ fn request_with_method(
     build_http_probe_request(&target, method)
 }
 
+pub(super) fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn trim_ows(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |pos| pos + 1);
+    &bytes[start..end]
+}
+
 async fn h2_round(
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
     request: &http::Request<()>,
     method: http::Method,
     reporter: &Option<ScoreReporter>,
     first_response: bool,
-) -> Result<(ProbeMeasurement, http::StatusCode), RoundError> {
+) -> Result<(ProbeMeasurement, http::StatusCode, Vec<Vec<u8>>), RoundError> {
     std::future::poll_fn(|context| sender.poll_ready(context))
         .await
         .map_err(|error| h2_round_error(error, "HTTP/2 request readiness failed"))?;
@@ -71,23 +92,45 @@ async fn h2_round(
         reporter_first_response(reporter);
     }
     reporter_rx(reporter, 1);
+    let locations = response
+        .headers()
+        .get_all(http::header::LOCATION)
+        .iter()
+        .map(|value| trim_ows(value.as_bytes()).to_vec())
+        .collect();
     Ok((
         ProbeMeasurement {
             latency: start.elapsed(),
             observed_at: SystemTime::now(),
         },
         response.status(),
+        locations,
     ))
 }
 
 /// Cold or warmed HTTP/2 requests, driven inline so cancellation drops the
 /// actual connection instead of detaching an aborted driver.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn exchange_http2<S>(
     stream: S,
     request: &http::Request<()>,
     reporter: &Option<ScoreReporter>,
     timeout: Duration,
     cold: bool,
+) -> anyhow::Result<ProbeMeasurement>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    exchange_http2_with_assertion(stream, request, reporter, timeout, cold, None).await
+}
+
+pub(super) async fn exchange_http2_with_assertion<S>(
+    stream: S,
+    request: &http::Request<()>,
+    reporter: &Option<ScoreReporter>,
+    timeout: Duration,
+    cold: bool,
+    assertion: Option<&HttpProbeAssertion>,
 ) -> anyhow::Result<ProbeMeasurement>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -108,7 +151,7 @@ where
         let warm = if cold {
             None
         } else {
-            let (warm, status) = tokio::time::timeout(
+            let (warm, status, _) = tokio::time::timeout(
                 timeout,
                 h2_round(&mut sender, request, http::Method::HEAD, reporter, true),
             )
@@ -118,6 +161,7 @@ where
             validate_status_code(status)?;
             Some(warm)
         };
+        let fallback = if assertion.is_some() { None } else { warm };
         match tokio::time::timeout(
             timeout,
             h2_round(
@@ -130,15 +174,21 @@ where
         )
         .await
         {
-            Ok(Ok((measured, status))) => {
-                validate_status_code(status)?;
+            Ok(Ok((measured, status, locations))) => {
+                if let Some(assertion) = assertion {
+                    assertion
+                        .validate(status, &locations)
+                        .map_err(anyhow::Error::new)?;
+                } else {
+                    validate_status_code(status)?;
+                }
                 if let Some(reporter) = reporter {
                     reporter.probe_latency(measured.latency);
                 }
                 Ok(measured)
             }
-            Ok(Err(RoundError::Transport(error))) => warm.ok_or(error),
-            Err(_) => warm.ok_or_else(|| phase_timeout("HTTP probe request timed out")),
+            Ok(Err(RoundError::Transport(error))) => fallback.ok_or(error),
+            Err(_) => fallback.ok_or_else(|| phase_timeout("HTTP probe request timed out")),
             Ok(Err(RoundError::Invalid(error))) => Err(error),
         }
     };
@@ -171,7 +221,7 @@ async fn read_response_head<S>(
     reporter: &Option<ScoreReporter>,
     first_response: bool,
     response_started: &mut bool,
-) -> Result<http::StatusCode, RoundError>
+) -> Result<(http::StatusCode, Vec<Vec<u8>>), RoundError>
 where
     S: AsyncBufRead + Unpin,
 {
@@ -227,9 +277,9 @@ where
         reporter_rx(reporter, consumed);
         if let Some(end) = complete {
             head.truncate(end);
-            let status = validate_response_head(&head).map_err(RoundError::Invalid)?;
+            let (status, locations) = validate_response_head(&head).map_err(RoundError::Invalid)?;
             if !status.is_informational() || status == http::StatusCode::SWITCHING_PROTOCOLS {
-                return Ok(status);
+                return Ok((status, locations));
             }
             head.clear();
         }
@@ -246,7 +296,7 @@ async fn http1_round<S>(
     first_response: bool,
     timeout: Duration,
     flush: bool,
-) -> Result<(ProbeMeasurement, http::StatusCode), RoundError>
+) -> Result<(ProbeMeasurement, http::StatusCode, Vec<Vec<u8>>), RoundError>
 where
     S: AsyncBufRead + AsyncWrite + Unpin,
 {
@@ -263,7 +313,7 @@ where
             })?;
         }
         reporter_tx(reporter, wire.len());
-        let status =
+        let (status, locations) =
             read_response_head(stream, reporter, first_response, &mut response_started).await?;
         Ok((
             ProbeMeasurement {
@@ -271,6 +321,7 @@ where
                 observed_at: SystemTime::now(),
             },
             status,
+            locations,
         ))
     };
     match tokio::time::timeout(timeout, round).await {
@@ -289,7 +340,8 @@ where
 }
 
 /// Cold or warmed HTTP/1.x requests. Only measured-round transport failure
-/// may fall back to a validated warm response.
+/// may fall back to a validated warm response (disabled when assertions apply).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn exchange_http1<S>(
     stream: &mut S,
     request: &http::Request<()>,
@@ -300,7 +352,21 @@ pub(super) async fn exchange_http1<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    exchange_http1_inner(stream, request, reporter, timeout, cold, false).await
+    exchange_http1_with_assertion(stream, request, reporter, timeout, cold, None).await
+}
+
+pub(super) async fn exchange_http1_with_assertion<S>(
+    stream: &mut S,
+    request: &http::Request<()>,
+    reporter: &Option<ScoreReporter>,
+    timeout: Duration,
+    cold: bool,
+    assertion: Option<&HttpProbeAssertion>,
+) -> anyhow::Result<ProbeMeasurement>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    exchange_http1_inner(stream, request, reporter, timeout, cold, false, assertion).await
 }
 
 pub(super) async fn exchange_routed_http1<S>(
@@ -312,9 +378,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // A proxy codec can accept the complete request while retaining ciphertext.
-    exchange_http1_inner(stream, request, &None, timeout, true, true).await
+    exchange_http1_inner(stream, request, &None, timeout, true, true, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange_http1_inner<S>(
     stream: S,
     request: &http::Request<()>,
@@ -322,6 +389,7 @@ async fn exchange_http1_inner<S>(
     timeout: Duration,
     cold: bool,
     flush: bool,
+    assertion: Option<&HttpProbeAssertion>,
 ) -> anyhow::Result<ProbeMeasurement>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -330,7 +398,7 @@ where
     let warm = if cold {
         None
     } else {
-        let (warm, status) = http1_round(
+        let (warm, status, _) = http1_round(
             &mut stream,
             request,
             &http::Method::HEAD,
@@ -345,6 +413,7 @@ where
         validate_status_code(status)?;
         Some(warm)
     };
+    let fallback = if assertion.is_some() { None } else { warm };
     match http1_round(
         &mut stream,
         request,
@@ -357,14 +426,20 @@ where
     )
     .await
     {
-        Ok((measured, status)) => {
-            validate_status_code(status)?;
+        Ok((measured, status, locations)) => {
+            if let Some(assertion) = assertion {
+                assertion
+                    .validate(status, &locations)
+                    .map_err(anyhow::Error::new)?;
+            } else {
+                validate_status_code(status)?;
+            }
             if let Some(reporter) = reporter {
                 reporter.probe_latency(measured.latency);
             }
             Ok(measured)
         }
-        Err(RoundError::Transport(error)) => warm.ok_or(error),
+        Err(RoundError::Transport(error)) => fallback.ok_or(error),
         Err(RoundError::Invalid(error)) => Err(error),
     }
 }
@@ -377,7 +452,7 @@ fn validate_status_code(status: http::StatusCode) -> anyhow::Result<()> {
     }
 }
 
-fn validate_response_head(head: &[u8]) -> anyhow::Result<http::StatusCode> {
+fn validate_response_head(head: &[u8]) -> anyhow::Result<(http::StatusCode, Vec<Vec<u8>>)> {
     if head.len() > MAX_HTTP_RESPONSE_HEAD || !head.ends_with(b"\r\n\r\n") {
         return Err(anyhow!("incomplete HTTP response head"));
     }
@@ -411,6 +486,7 @@ fn validate_response_head(head: &[u8]) -> anyhow::Result<http::StatusCode> {
     }
     let status = http::StatusCode::from_bytes(code).context("invalid HTTP status code")?;
 
+    let mut locations = Vec::new();
     for raw_line in lines {
         if raw_line.is_empty() {
             continue;
@@ -426,14 +502,18 @@ fn validate_response_head(head: &[u8]) -> anyhow::Result<http::StatusCode> {
         if name.is_empty() || !name.iter().copied().all(is_header_name_byte) {
             return Err(anyhow!("malformed HTTP response header name"));
         }
-        if line[colon + 1..]
+        let value = &line[colon + 1..];
+        if value
             .iter()
             .any(|byte| (*byte < b' ' && *byte != b'\t') || *byte == 0x7f)
         {
             return Err(anyhow!("malformed HTTP response header value"));
         }
+        if name.eq_ignore_ascii_case(b"location") {
+            locations.push(trim_ows(value).to_vec());
+        }
     }
-    Ok(status)
+    Ok((status, locations))
 }
 
 fn is_header_name_byte(byte: u8) -> bool {

@@ -39,17 +39,24 @@ use uuid::Uuid;
 type ScoreFeedbackFactory =
     Arc<dyn Fn(Uuid, ScoreSelectionContext) -> Option<ScoreFeedback> + Send + Sync>;
 
-/// Per-(node, check_url) probe state for URLTest groups with a custom
-/// `check_url` (sing-box urltest `url` option). Deliberately simpler than
-/// [`PerProtocolState`]: TCP-only, no traffic counters, no permanent stop
-/// (deep backoff keeps probing on the max-cooldown cadence, same as the
-/// global probe path).
+/// Reason a member is currently excluded by a group's custom HTTP check assertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlExclusion {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// Per-(node, check_spec) probe state for groups with a custom `check_url`
+/// (and optional HTTP method / response assertions). Deliberately simpler than
+/// [`PerProtocolState`]: no traffic counters, no permanent stop (deep backoff
+/// keeps probing on the max-cooldown cadence, same as the global probe path).
 #[derive(Debug, Clone)]
 struct UrlProbeState {
     alive: bool,
     consecutive_failures: u32,
     consecutive_successes: u32,
     cooldown_until: Instant,
+    exclusion: Option<UrlExclusion>,
 }
 
 impl UrlProbeState {
@@ -59,6 +66,7 @@ impl UrlProbeState {
             consecutive_failures: 0,
             consecutive_successes: 0,
             cooldown_until: Instant::now(),
+            exclusion: None,
         }
     }
 }
@@ -113,13 +121,14 @@ pub fn alive_index(domain: ProbeDomain, ipver: IpVersion) -> usize {
 }
 
 /// Result of one HTTP health probe. Only a complete warm exchange is healthy
-/// and contributes latency; setup and target-exchange failures stay distinct
-/// for diagnostics.
+/// and contributes latency; setup, exchange, and policy assertion failures stay
+/// distinct for diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpProbeResult {
     WarmSuccess(Duration),
     SetupFailure(String),
     ExchangeFailure(String),
+    AssertionFailure { code: &'static str, detail: String },
     LocalRefusal(crate::proxy::PacketRejection),
     Cancelled,
 }
@@ -158,6 +167,19 @@ pub trait HttpProber: Send + Sync {
         timeout: Duration,
         cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>>;
+
+    /// Probe with a full per-group check specification (method + response assertions).
+    /// Implementations that do not override this fall back to plain URL probing.
+    fn probe_http_spec(
+        &self,
+        node_id: Uuid,
+        addr: SocketAddr,
+        spec: &honk_config::check::GroupCheckSpec,
+        timeout: Duration,
+        cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        self.probe_http(node_id, addr, &spec.url, timeout, cancel)
+    }
 }
 
 /// Type-erased HTTP prober stored in `AliveDialerSet`.
@@ -527,21 +549,22 @@ pub struct AliveDialerSet {
     /// (resolved on the health loop, off caller locks such as `SharedGroupManager`).
     pending_url_group_wakes: Mutex<HashSet<String>>,
     url_group_wake_notify: tokio::sync::Notify,
-    /// Group → custom check URL for per-group health check targets
-    /// (sing-box urltest `url` option). Members are resolved dynamically
-    /// each probe cycle through `url_member_resolver` — sub-group picks
-    /// change over time, a static list would go stale.
-    group_check_urls: RwLock<HashMap<String, String>>,
+    /// Group → custom check specification (URL, optional method and response
+    /// assertions). Members are resolved dynamically each probe cycle through
+    /// `url_member_resolver` — sub-group picks change over time, a static list
+    /// would go stale.
+    group_check_urls: RwLock<HashMap<String, honk_config::check::GroupCheckSpec>>,
     /// Resolves a group's member tags to `(tag, current leaf node)` pairs
     /// for custom-URL probing (installed by honk-core via the group
     /// manager; direct members map to themselves).
     url_member_resolver: RwLock<Option<UrlMemberResolver>>,
-    /// (member tag, check_url) → probe state (TCP-only, see [`UrlProbeState`]).
+    /// (member tag, check_spec) → probe state (see [`UrlProbeState`]).
     /// Keyed by member TAG, not NodeId: a member may be a nested sub-group,
     /// which has no node identity (sing-box RealTag semantics).
-    url_states: RwLock<HashMap<(String, String), UrlProbeState>>,
-    /// (member tag, check_url) → latency collection for selection ranking.
-    url_collections: RwLock<HashMap<(String, String), Arc<DialerCollection>>>,
+    url_states: RwLock<HashMap<(String, honk_config::check::GroupCheckSpec), UrlProbeState>>,
+    /// (member tag, check_spec) → latency collection for selection ranking.
+    url_collections:
+        RwLock<HashMap<(String, honk_config::check::GroupCheckSpec), Arc<DialerCollection>>>,
     /// check_url → cached resolved IPs (same caching as `check_url_ips`).
     url_check_ips: RwLock<HashMap<String, Vec<SocketAddr>>>,
 }
@@ -1053,14 +1076,14 @@ impl AliveDialerSet {
                 }
             }
         }
-        let mut dead_urls = HashSet::new();
+        let mut dead_specs = HashSet::new();
         {
             let mut url_states = self.url_states.write();
-            for ((_, url), state) in url_states.iter_mut() {
+            for ((_, spec), state) in url_states.iter_mut() {
                 state.cooldown_until = now;
                 if !state.alive {
                     state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
-                    dead_urls.insert(url.clone());
+                    dead_specs.insert(spec.clone());
                 }
             }
         }
@@ -1071,10 +1094,10 @@ impl AliveDialerSet {
                 self.trigger_probe_node_only(node_id);
             }
         }
-        for (group, url) in self.group_check_urls() {
+        for (group, spec) in self.group_check_specs() {
             if !self.is_group_idle(&group)
                 || !self.pinned_url_members_for(&group).is_empty()
-                || dead_urls.contains(&url)
+                || dead_specs.contains(&spec)
             {
                 self.enqueue_url_group_wake(&group);
             }

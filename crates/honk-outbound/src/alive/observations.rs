@@ -231,6 +231,24 @@ impl HealthObservation {
         latency: Option<Duration>,
         observed_at: SystemTime,
     ) -> Self {
+        Self::probe_with_error(
+            domain,
+            measurement,
+            ip_version,
+            latency,
+            observed_at,
+            latency.is_none().then_some("probe_failed"),
+        )
+    }
+
+    pub fn probe_with_error(
+        domain: ProbeDomain,
+        measurement: HealthMeasurement,
+        ip_version: IpVersion,
+        latency: Option<Duration>,
+        observed_at: SystemTime,
+        error: Option<&'static str>,
+    ) -> Self {
         Self {
             transport: if domain == ProbeDomain::Tcp {
                 HealthTransport::Tcp
@@ -256,7 +274,7 @@ impl HealthObservation {
             },
             latency,
             observed_at,
-            error: latency.is_none().then_some("probe_failed"),
+            error,
         }
     }
 

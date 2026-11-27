@@ -91,11 +91,20 @@ impl GroupManager {
         else {
             return None;
         };
+        let check_spec = group.check_spec();
         let selectable = if domain == ProbeDomain::Tcp
-            && let Some(url) = group.check_url.as_deref()
+            && let Some(spec) = check_spec.as_ref()
             && let Some(alive) = &self.alive_set
         {
-            alive.is_alive_for_url(&node.name, url)
+            alive.is_alive_for_spec(&node.name, spec)
+        } else if domain != ProbeDomain::Tcp
+            && let Some(spec) = check_spec.as_ref().filter(|spec| spec.has_assertions())
+            && self
+                .alive_set
+                .as_ref()
+                .is_some_and(|alive| alive.is_assertion_excluded_for_spec(&node.name, spec))
+        {
+            false
         } else {
             self.is_node_selectable_for_domain(node.id, domain, ipver)
         };
@@ -281,6 +290,7 @@ impl GroupManager {
             // evaluation (which ranks by the latency fallback chain).
         }
 
+        let check_spec = group.check_spec();
         let best_index = self.pick_best_index_by_latency(candidates, group, network, ipver);
         let best = &candidates[best_index];
 
@@ -292,13 +302,8 @@ impl GroupManager {
                 .inspect(|current| observation::previous_tag(self, group, &current.tag))
                 && let Some(pos) = candidates.iter().position(|c| c.tag() == current.tag)
             {
-                let best_latency = self.node_latency(
-                    best.node,
-                    network,
-                    ipver,
-                    group.check_url.as_deref(),
-                    best.tag(),
-                );
+                let best_latency =
+                    self.node_latency(best.node, network, ipver, check_spec.as_ref(), best.tag());
                 // Hysteresis baseline is the incumbent's *current* measured
                 // latency, not the latency recorded when it was selected
                 // (sing-box `Select()` / mihomo `fast()` parity): with the
@@ -310,7 +315,7 @@ impl GroupManager {
                     candidates[pos].node,
                     network,
                     ipver,
-                    group.check_url.as_deref(),
+                    check_spec.as_ref(),
                     candidates[pos].tag(),
                 );
                 if current_latency != Duration::MAX
@@ -328,13 +333,7 @@ impl GroupManager {
             }
         }
 
-        let latency = self.node_latency(
-            best.node,
-            network,
-            ipver,
-            group.check_url.as_deref(),
-            best.tag(),
-        );
+        let latency = self.node_latency(best.node, network, ipver, check_spec.as_ref(), best.tag());
         (best_index, Some(latency))
     }
 
@@ -447,6 +446,7 @@ impl GroupManager {
         network: SelectionNetwork,
         ipver: IpVersion,
     ) -> usize {
+        let check_spec = group.check_spec();
         candidates
             .iter()
             .enumerate()
@@ -456,7 +456,7 @@ impl GroupManager {
                 observation::latency_tier(c, demoted);
                 (
                     demoted,
-                    self.node_latency(c.node, network, ipver, group.check_url.as_deref(), c.tag()),
+                    self.node_latency(c.node, network, ipver, check_spec.as_ref(), c.tag()),
                 )
             })
             .map(|(index, _)| index)
@@ -507,15 +507,15 @@ impl GroupManager {
         node: &Node,
         network: SelectionNetwork,
         ipver: IpVersion,
-        check_url: Option<&str>,
+        check_spec: Option<&honk_config::check::GroupCheckSpec>,
         tag: &str,
     ) -> Duration {
         let latency = match network {
-            SelectionNetwork::Tcp => match check_url {
-                Some(url) => self
+            SelectionNetwork::Tcp => match check_spec {
+                Some(spec) => self
                     .alive_set
                     .as_ref()
-                    .and_then(|a| a.get_avg_latency_for_url(tag, url)),
+                    .and_then(|a| a.get_avg_latency_for_spec(tag, spec)),
                 None => self
                     .alive_set
                     .as_ref()
@@ -542,9 +542,9 @@ impl GroupManager {
         mut candidates: Vec<Candidate<'a>>,
         network: SelectionNetwork,
         ipver: IpVersion,
-        check_url: Option<&str>,
+        check_spec: Option<&honk_config::check::GroupCheckSpec>,
     ) -> Vec<Candidate<'a>> {
-        candidates.sort_by_key(|c| self.node_latency(c.node, network, ipver, check_url, c.tag()));
+        candidates.sort_by_key(|c| self.node_latency(c.node, network, ipver, check_spec, c.tag()));
         observation::ordered(&candidates);
         candidates
     }

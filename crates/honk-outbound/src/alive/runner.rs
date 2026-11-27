@@ -420,14 +420,14 @@ impl AliveDialerSet {
         concurrency: usize,
         cancel: &ProbeCancellation,
     ) {
-        let group_urls = self.group_check_urls();
-        if group_urls.is_empty() || cancel.is_cancelled() {
+        let group_specs = self.group_check_specs();
+        if group_specs.is_empty() || cancel.is_cancelled() {
             return;
         }
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
         let mut join_set = tokio::task::JoinSet::new();
         let native_epoch = self.health_epoch();
-        for (group, url) in group_urls {
+        for (group, spec) in group_specs {
             if cancel.is_cancelled() {
                 break;
             }
@@ -435,14 +435,14 @@ impl AliveDialerSet {
             if members.is_empty()
                 || members
                     .iter()
-                    .all(|member| self.is_alive_for_url(&member.tag, &url))
+                    .all(|member| self.is_alive_for_spec(&member.tag, &spec))
             {
                 continue;
             }
             let idle = self.is_group_idle(&group);
             let all_dead = !members
                 .iter()
-                .any(|member| self.is_alive_for_url(&member.tag, &url));
+                .any(|member| self.is_alive_for_spec(&member.tag, &spec));
             let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 continue;
@@ -451,8 +451,8 @@ impl AliveDialerSet {
                 if cancel.is_cancelled() {
                     break;
                 }
-                if self.is_alive_for_url(&member.tag, &url)
-                    || !self.should_probe_url(&member.tag, &url)
+                if self.is_alive_for_spec(&member.tag, &spec)
+                    || !self.should_probe_spec(&member.tag, &spec)
                 {
                     continue;
                 }
@@ -463,14 +463,16 @@ impl AliveDialerSet {
                     continue;
                 }
                 let this = Arc::clone(self);
-                let url = url.clone();
+                let group = group.clone();
+                let spec = spec.clone();
                 let permit = Arc::clone(&semaphore);
                 join_set.spawn(async move {
                     let _p = permit.acquire().await;
-                    this.probe_node_with_url(
+                    this.probe_node_with_spec(
+                        &group,
                         &member.tag,
                         member.leaf,
-                        &url,
+                        &spec,
                         timeout,
                         member.native.zip(native_epoch),
                     )
@@ -491,13 +493,13 @@ impl AliveDialerSet {
         timeout: Duration,
         cancel: &ProbeCancellation,
     ) {
-        let group_urls = self.group_check_urls();
-        if group_urls.is_empty() || cancel.is_cancelled() {
+        let group_specs = self.group_check_specs();
+        if group_specs.is_empty() || cancel.is_cancelled() {
             return;
         }
         let native_epoch = self.health_epoch();
         let now = Instant::now();
-        for (group, url) in group_urls {
+        for (group, spec) in group_specs {
             if cancel.is_cancelled() {
                 break;
             }
@@ -508,7 +510,7 @@ impl AliveDialerSet {
             let idle = self.is_group_idle(&group);
             let all_dead = !members
                 .iter()
-                .any(|member| self.is_alive_for_url(&member.tag, &url));
+                .any(|member| self.is_alive_for_spec(&member.tag, &spec));
             let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 continue;
@@ -529,14 +531,15 @@ impl AliveDialerSet {
                 if let Some(state) = self
                     .url_states
                     .write()
-                    .get_mut(&(member.tag.clone(), url.clone()))
+                    .get_mut(&(member.tag.clone(), spec.clone()))
                 {
                     state.cooldown_until = now;
                 }
-                self.probe_node_with_url(
+                self.probe_node_with_spec(
+                    &group,
                     &member.tag,
                     member.leaf,
-                    &url,
+                    &spec,
                     timeout,
                     member.native.zip(native_epoch),
                 )
@@ -555,7 +558,7 @@ impl AliveDialerSet {
             return;
         };
         let cancel = permit.cancellation();
-        let Some(url) = self.group_check_urls.read().get(group).cloned() else {
+        let Some(spec) = self.group_check_urls.read().get(group).cloned() else {
             return;
         };
         let members = self.url_members_for(group);
@@ -565,7 +568,7 @@ impl AliveDialerSet {
         let idle = self.is_group_idle(group);
         let all_dead = !members
             .iter()
-            .any(|member| self.is_alive_for_url(&member.tag, &url));
+            .any(|member| self.is_alive_for_spec(&member.tag, &spec));
         let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(group));
         if pinned.as_ref().is_some_and(HashSet::is_empty) {
             return;
@@ -587,19 +590,21 @@ impl AliveDialerSet {
             if let Some(state) = self
                 .url_states
                 .write()
-                .get_mut(&(member.tag.clone(), url.clone()))
+                .get_mut(&(member.tag.clone(), spec.clone()))
             {
                 state.cooldown_until = now;
             }
             let this = Arc::clone(self);
-            let url = url.clone();
+            let group_name = group.to_owned();
+            let spec = spec.clone();
             let permit = Arc::clone(&semaphore);
             join_set.spawn(async move {
                 let _p = permit.acquire().await;
-                this.probe_node_with_url(
+                this.probe_node_with_spec(
+                    &group_name,
                     &member.tag,
                     member.leaf,
-                    &url,
+                    &spec,
                     timeout,
                     member.native.zip(native_epoch),
                 )
@@ -679,7 +684,7 @@ impl AliveDialerSet {
         // recorded under the sub-group's tag (sing-box RealTag semantics),
         // so nested groups rank correctly even as sub-picks change.
         let native_epoch = self.health_epoch();
-        for (group, url) in self.group_check_urls() {
+        for (group, spec) in self.group_check_specs() {
             let idle = self.is_group_idle(&group);
             let pinned = idle.then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
@@ -696,18 +701,20 @@ impl AliveDialerSet {
                 {
                     continue;
                 }
-                if !self.should_probe_url(&member.tag, &url) {
+                if !self.should_probe_spec(&member.tag, &spec) {
                     continue;
                 }
                 let this = self.clone();
-                let url = url.clone();
+                let group = group.clone();
+                let spec = spec.clone();
                 let permit = semaphore.clone();
                 join_set.spawn(async move {
                     let _p = permit.acquire().await;
-                    this.probe_node_with_url(
+                    this.probe_node_with_spec(
+                        &group,
                         &member.tag,
                         member.leaf,
-                        &url,
+                        &spec,
                         timeout,
                         member.native.zip(native_epoch),
                     )

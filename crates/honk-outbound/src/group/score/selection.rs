@@ -103,12 +103,30 @@ impl super::GroupManager {
         probe_url: &str,
         default_probe_url: &str,
     ) -> Option<ScoreFeedback> {
+        self.feedback_for_http_probe_spec(
+            node_id,
+            context,
+            &honk_config::check::GroupCheckSpec::plain(probe_url),
+            default_probe_url,
+        )
+    }
+
+    /// Attribute configured HTTP quality only to groups checking the exact same
+    /// [`honk_config::check::GroupCheckSpec`] (URL, method, and assertions).
+    pub fn feedback_for_http_probe_spec(
+        &self,
+        node_id: Uuid,
+        context: ScoreSelectionContext,
+        probe_spec: &honk_config::check::GroupCheckSpec,
+        default_probe_url: &str,
+    ) -> Option<ScoreFeedback> {
+        let default_spec = honk_config::check::GroupCheckSpec::plain(default_probe_url);
         let attributions: Vec<_> = self
             .groups
             .values()
             .map(|entry| &entry.group)
             .filter(|group| group.policy == honk_config::group::GroupPolicy::Score)
-            .filter(|group| group.check_url.as_deref().unwrap_or(default_probe_url) == probe_url)
+            .filter(|group| group.check_spec().as_ref().unwrap_or(&default_spec) == probe_spec)
             .filter(|group| self.group_reaches_node(&group.name, node_id))
             .map(|group| ScoreAttribution {
                 group: group.name.clone(),
@@ -356,11 +374,12 @@ impl super::GroupManager {
                     );
                     observation::metric("sorting_latency", None);
                     observation::reason("retry_candidates_pending");
+                    let check_spec = group.check_spec();
                     let candidates = self.order_by_latency(
                         candidates,
                         context.network,
                         context.health_family,
-                        group.check_url.as_deref(),
+                        check_spec.as_ref(),
                     );
                     let root_has_exit = group.exit.is_some();
                     let preview_key = |candidate: &super::Candidate<'_>| {
@@ -994,13 +1013,14 @@ impl super::GroupManager {
                     break None;
                 }
                 observation::clear_previous();
+                let check_spec = group.check_spec();
                 if rules.cold_urltest
                     && !candidates.iter().any(|candidate| {
                         self.node_latency(
                             candidate.node,
                             context.network,
                             context.health_family,
-                            group.check_url.as_deref(),
+                            check_spec.as_ref(),
                             candidate.tag(),
                         ) != Duration::MAX
                     })
@@ -1011,7 +1031,7 @@ impl super::GroupManager {
                         candidates,
                         context.network,
                         context.health_family,
-                        group.check_url.as_deref(),
+                        check_spec.as_ref(),
                     );
                     let ordered = if effects.applies() {
                         ordered

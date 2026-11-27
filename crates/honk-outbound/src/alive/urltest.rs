@@ -1,9 +1,10 @@
 use super::collection::DialerCollection;
 use super::{
     AliveDialerSet, DEFAULT_GROUP_IDLE_TIMEOUT, IpVersion, ProbeDomain, RECOVERY_SUCCESSES_NEEDED,
-    UrlMemberResolver, UrlProbeMember, UrlProbeState, alive_index, probe_backoff,
+    UrlExclusion, UrlMemberResolver, UrlProbeMember, UrlProbeState, alive_index, probe_backoff,
     probe_failure_threshold,
 };
+use honk_config::check::GroupCheckSpec;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -277,22 +278,39 @@ impl AliveDialerSet {
     /// shape as [`AliveDialerSet::sync_idle_groups`]: `groups` is
     /// `(group name, check_url)` for every group that has a custom
     /// `check_url`. Entries for groups absent from `groups` are dropped;
-    /// per-(tag, url) probe state and latency data survive as long as the
-    /// URL itself is still in use by some group.
+    /// per-(tag, spec) probe state and latency data survive as long as the
+    /// spec itself is still in use by some group.
     pub fn sync_group_check_urls(&self, groups: &[(String, String)]) {
+        let specs: Vec<_> = groups
+            .iter()
+            .map(|(group, url)| (group.clone(), GroupCheckSpec::plain(url)))
+            .collect();
+        self.sync_group_check_specs(&specs);
+    }
+
+    /// Replace the whole custom check-spec table (config reload): `groups` is
+    /// `(group name, GroupCheckSpec)` for every group with a custom `check_url`.
+    /// Per-(tag, spec) state and latency data survive only while the exact spec
+    /// remains in use; DNS IP caches stay keyed by URL string.
+    pub fn sync_group_check_specs(&self, groups: &[(String, GroupCheckSpec)]) {
         {
             let mut map = self.group_check_urls.write();
             map.clear();
-            for (group, url) in groups {
-                map.insert(group.clone(), url.clone());
+            for (group, spec) in groups {
+                map.insert(group.clone(), spec.clone());
             }
             self.reset_group_health_observations();
         }
-        let (active_groups, active_urls): (HashSet<String>, HashSet<String>) = {
+        let (active_groups, active_specs, active_urls): (
+            HashSet<String>,
+            HashSet<GroupCheckSpec>,
+            HashSet<String>,
+        ) = {
             let map = self.group_check_urls.read();
             (
                 map.keys().cloned().collect(),
                 map.values().cloned().collect(),
+                map.values().map(|spec| spec.url.clone()).collect(),
             )
         };
         self.pending_url_group_wakes
@@ -303,10 +321,10 @@ impl AliveDialerSet {
             .retain(|url, _| active_urls.contains(url));
         self.url_states
             .write()
-            .retain(|(_, url), _| active_urls.contains(url));
+            .retain(|(_, spec), _| active_specs.contains(spec));
         self.url_collections
             .write()
-            .retain(|(_, url), _| active_urls.contains(url));
+            .retain(|(_, spec), _| active_specs.contains(spec));
     }
 
     /// Groups with a custom check URL: `(group name, url)`.
@@ -314,7 +332,16 @@ impl AliveDialerSet {
         self.group_check_urls
             .read()
             .iter()
-            .map(|(g, u)| (g.clone(), u.clone()))
+            .map(|(g, s)| (g.clone(), s.url.clone()))
+            .collect()
+    }
+
+    /// Groups with a custom check spec: `(group name, GroupCheckSpec)`.
+    pub fn group_check_specs(&self) -> Vec<(String, GroupCheckSpec)> {
+        self.group_check_urls
+            .read()
+            .iter()
+            .map(|(g, s)| (g.clone(), s.clone()))
             .collect()
     }
 
@@ -334,79 +361,135 @@ impl AliveDialerSet {
             .unwrap_or_default()
     }
 
-    /// Whether the member is alive for a custom check URL. The key is the
+    /// Whether the member is alive for a plain custom check URL. The key is the
     /// member tag; members never probed default to alive.
     pub fn is_alive_for_url(&self, node_id: &str, url: &str) -> bool {
+        self.is_alive_for_spec(node_id, &GroupCheckSpec::plain(url))
+    }
+
+    /// Whether the member is alive for a full custom check specification.
+    pub fn is_alive_for_spec(&self, node_id: &str, spec: &GroupCheckSpec) -> bool {
         self.url_states
             .read()
-            .get(&(node_id.to_string(), url.to_string()))
+            .get(&(node_id.to_string(), spec.clone()))
             .map(|s| s.alive)
             .unwrap_or(true)
+    }
+
+    /// Whether the member is currently excluded specifically by a failed HTTP
+    /// response assertion for `spec`.
+    pub fn is_assertion_excluded_for_spec(&self, node_id: &str, spec: &GroupCheckSpec) -> bool {
+        self.url_states
+            .read()
+            .get(&(node_id.to_string(), spec.clone()))
+            .is_some_and(|s| !s.alive && s.exclusion.is_some())
+    }
+
+    /// Current assertion exclusion reason for `(member tag, spec)`, if excluded.
+    pub fn url_exclusion_for_spec(
+        &self,
+        node_id: &str,
+        spec: &GroupCheckSpec,
+    ) -> Option<UrlExclusion> {
+        self.url_states
+            .read()
+            .get(&(node_id.to_string(), spec.clone()))
+            .filter(|s| !s.alive)
+            .and_then(|s| s.exclusion.clone())
     }
 
     /// Whether any probe result has been recorded for (member tag, url).
     pub fn has_url_state(&self, node_id: &str, url: &str) -> bool {
         self.url_states
             .read()
-            .contains_key(&(node_id.to_string(), url.to_string()))
+            .contains_key(&(node_id.to_string(), GroupCheckSpec::plain(url)))
     }
 
     /// Moving-average latency for (member tag, check_url) — the ranking
     /// metric for URLTest groups with a custom check URL.
     pub fn get_avg_latency_for_url(&self, node_id: &str, url: &str) -> Option<Duration> {
+        self.get_avg_latency_for_spec(node_id, &GroupCheckSpec::plain(url))
+    }
+
+    /// Moving-average latency for (member tag, check_spec).
+    pub fn get_avg_latency_for_spec(
+        &self,
+        node_id: &str,
+        spec: &GroupCheckSpec,
+    ) -> Option<Duration> {
         let cols = self.url_collections.read();
-        let coll = cols.get(&(node_id.to_string(), url.to_string()))?;
+        let coll = cols.get(&(node_id.to_string(), spec.clone()))?;
         let ma = coll.moving_average_duration();
         if ma > Duration::ZERO { Some(ma) } else { None }
     }
 
-    /// Record a successful custom-URL probe (recovery hysteresis mirrors
+    /// Record a successful plain custom-URL probe (recovery hysteresis mirrors
     /// the global path: a dead node needs RECOVERY_SUCCESSES_NEEDED
     /// consecutive successes to revive).
+    #[cfg(test)]
     pub(crate) fn record_url_probe_success(&self, node_id: &str, url: &str, latency: Duration) {
-        self.mark_url_probe_succeeded(node_id, url);
-        let key = (node_id.to_string(), url.to_string());
+        self.record_url_probe_success_spec(node_id, &GroupCheckSpec::plain(url), latency);
+    }
+
+    pub(crate) fn record_url_probe_success_spec(
+        &self,
+        node_id: &str,
+        spec: &GroupCheckSpec,
+        latency: Duration,
+    ) {
+        self.mark_url_probe_succeeded_spec(node_id, spec);
+        let key = (node_id.to_string(), spec.clone());
         let coll = {
             let mut cols = self.url_collections.write();
             cols.entry(key)
                 .or_insert_with(|| Arc::new(DialerCollection::new()))
                 .clone()
         };
-        if self.is_alive_for_url(node_id, url) {
+        if self.is_alive_for_spec(node_id, spec) {
             coll.mark_available(latency);
         }
     }
 
-    /// Advance only the (tag, url) liveness state machine. A builtin leaf
-    /// (direct/block) is exempt from URL probing, but a state that died
-    /// under a previous non-builtin leaf must still recover once the member
-    /// resolves to a builtin, or the tag stays filtered forever.
-    pub(crate) fn mark_url_probe_succeeded(&self, node_id: &str, url: &str) {
-        let key = (node_id.to_string(), url.to_string());
+    pub(crate) fn mark_url_probe_succeeded_spec(&self, node_id: &str, spec: &GroupCheckSpec) {
+        let key = (node_id.to_string(), spec.clone());
         let mut states = self.url_states.write();
         let e = states.entry(key).or_insert_with(UrlProbeState::new);
         if e.alive {
             e.consecutive_failures = 0;
             e.consecutive_successes = 0;
             e.cooldown_until = Instant::now();
+            e.exclusion = None;
         } else {
             e.consecutive_successes += 1;
             e.consecutive_failures = 0;
             if e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
+                let was_assertion_excluded = e.exclusion.take().is_some();
                 e.alive = true;
                 e.consecutive_successes = 0;
                 e.cooldown_until = Instant::now();
                 drop(states);
+                if was_assertion_excluded {
+                    tracing::info!(
+                        member = %node_id,
+                        url = %spec.url,
+                        "group check member recovered after assertion exclusion"
+                    );
+                }
                 self.notify_policy_change();
             }
         }
     }
 
-    /// Record a failed custom-URL probe: TCP-probe parity — three
+    /// Record a failed plain custom-URL probe: TCP-probe parity — three
     /// consecutive failures kill the node for this URL; backoff 5s→300s
     /// with no permanent stop.
+    #[cfg(test)]
     pub(crate) fn record_url_probe_failure(&self, node_id: &str, url: &str) {
-        let key = (node_id.to_string(), url.to_string());
+        self.record_url_probe_failure_spec(node_id, &GroupCheckSpec::plain(url));
+    }
+
+    pub(crate) fn record_url_probe_failure_spec(&self, node_id: &str, spec: &GroupCheckSpec) {
+        let key = (node_id.to_string(), spec.clone());
         let mut states = self.url_states.write();
         let e = states.entry(key).or_insert_with(UrlProbeState::new);
         e.consecutive_successes = 0;
@@ -419,27 +502,91 @@ impl AliveDialerSet {
         e.cooldown_until = Instant::now() + backoff;
         if e.alive && e.consecutive_failures >= probe_failure_threshold(ProbeDomain::Tcp) {
             e.alive = false;
+            e.exclusion = None;
             drop(states);
             self.notify_policy_change();
         }
     }
 
-    /// Whether a (node, url) probe is due (deep backoff still probes on
-    /// the slow cadence, matching the global path).
+    /// Record a confirmed HTTP response assertion failure for a group's custom
+    /// check spec: immediately excludes `(node_id, spec)` on the first failure
+    /// so mis-located/rejected exits do not serve traffic for 3 cycles. Logs
+    /// WARN once per entered exclusion state and DEBUG while persisting.
+    pub(crate) fn record_url_probe_assertion_failure(
+        &self,
+        group: &str,
+        node_id: &str,
+        leaf: Uuid,
+        spec: &GroupCheckSpec,
+        code: &'static str,
+        detail: String,
+    ) {
+        let key = (node_id.to_string(), spec.clone());
+        let mut states = self.url_states.write();
+        let e = states.entry(key).or_insert_with(UrlProbeState::new);
+        let was_alive = e.alive;
+        e.consecutive_successes = 0;
+        e.consecutive_failures += 1;
+        let backoff = probe_backoff(
+            self.base_cooldown,
+            self.max_cooldown,
+            e.consecutive_failures,
+        );
+        e.cooldown_until = Instant::now() + backoff;
+        e.alive = false;
+        let detail_for_log = detail.clone();
+        e.exclusion = Some(UrlExclusion { code, detail });
+        drop(states);
+        if was_alive {
+            tracing::warn!(
+                group = %group,
+                member = %node_id,
+                leaf = %leaf,
+                url = %spec.url,
+                reason = code,
+                detail = %detail_for_log,
+                "group check assertion excluded member"
+            );
+            self.notify_policy_change();
+        } else {
+            tracing::debug!(
+                group = %group,
+                member = %node_id,
+                leaf = %leaf,
+                url = %spec.url,
+                reason = code,
+                detail = %detail_for_log,
+                "group check assertion exclusion persists"
+            );
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn should_probe_url(&self, node_id: &str, url: &str) -> bool {
+        self.should_probe_spec(node_id, &GroupCheckSpec::plain(url))
+    }
+
+    /// Whether a (node, spec) probe is due (deep backoff still probes on
+    /// the slow cadence, matching the global path).
+    pub(super) fn should_probe_spec(&self, node_id: &str, spec: &GroupCheckSpec) -> bool {
         self.url_states
             .read()
-            .get(&(node_id.to_string(), url.to_string()))
+            .get(&(node_id.to_string(), spec.clone()))
             .map(|s| Instant::now() >= s.cooldown_until)
             .unwrap_or(true)
     }
 
     #[cfg(test)]
     pub(crate) fn reset_url_backoff_for_recovery(&self, node_id: &str, url: &str) {
+        self.reset_url_spec_backoff_for_recovery(node_id, &GroupCheckSpec::plain(url));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_url_spec_backoff_for_recovery(&self, node_id: &str, spec: &GroupCheckSpec) {
         if let Some(state) = self
             .url_states
             .write()
-            .get_mut(&(node_id.to_string(), url.to_string()))
+            .get_mut(&(node_id.to_string(), spec.clone()))
         {
             state.cooldown_until = Instant::now();
             if !state.alive {
@@ -599,13 +746,13 @@ impl AliveDialerSet {
         if prev == 0 || now_ns.saturating_sub(prev) >= slot.timeout_ns {
             let members = entry.members.clone();
             drop(idle);
-            let custom_url = self.group_check_urls.read().get(group).cloned();
-            let has_custom_url = if let Some(url) = custom_url {
+            let custom_spec = self.group_check_urls.read().get(group).cloned();
+            let has_custom_url = if let Some(spec) = custom_spec {
                 let now = Instant::now();
                 {
                     let mut url_states = self.url_states.write();
-                    for ((_, state_url), state) in url_states.iter_mut() {
-                        if state_url == &url {
+                    for ((_, state_spec), state) in url_states.iter_mut() {
+                        if state_spec == &spec {
                             state.cooldown_until = now;
                         }
                     }
@@ -739,10 +886,10 @@ impl AliveDialerSet {
         }
         let now = Instant::now();
         for (group, tag) in pins {
-            let Some(url) = self.group_check_urls.read().get(group).cloned() else {
+            let Some(spec) = self.group_check_urls.read().get(group).cloned() else {
                 continue;
             };
-            if let Some(state) = self.url_states.write().get_mut(&(tag.clone(), url)) {
+            if let Some(state) = self.url_states.write().get_mut(&(tag.clone(), spec)) {
                 state.cooldown_until = now;
             }
             self.enqueue_url_group_wake(group);

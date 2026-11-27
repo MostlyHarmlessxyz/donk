@@ -1002,3 +1002,120 @@ fn https_connector_tracks_tls_mode_and_reuses_shared_context() {
     let tls_again = build("tls");
     assert!(!tls_again.is_chrome() && tls_again.context_ptr() == tls.context_ptr());
 }
+
+#[tokio::test]
+async fn test_exchange_http1_assertion_rejects_cn_redirect_and_never_falls_back() {
+    let assertion = HttpProbeAssertion {
+        expect_status: Some(honk_config::check::StatusCodeSpec::parse("200").unwrap()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+
+    // 1. Round 1 (HEAD) returns 200; Round 2 (GET) returns 100 Continue + 302 with
+    // mixed-case Location header + OWS + non-UTF8 prefix around pref=hkredirect.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let n = server.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HEAD "));
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let n = server.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("GET "));
+        let mut resp = Vec::new();
+        resp.extend_from_slice(b"HTTP/1.1 100 Continue\r\nLocation: ignored-1xx\r\n\r\n");
+        resp.extend_from_slice(b"HTTP/1.1 302 Found\r\n");
+        resp.extend_from_slice(b"Location: https://example.com/first\r\n");
+        resp.extend_from_slice(
+            b"lOcAtIoN:\t https://www.google.com.hk/url?x=\xff&PREF=HKRedirect&q=1 \r\n",
+        );
+        resp.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+        server.write_all(&resp).await.unwrap();
+    });
+    let request = http_probe_request("http://www.google.com/", "GET").unwrap();
+    let err = exchange_http1_with_assertion(
+        &mut client,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    let failure = assertion_failure(&err).expect("typed assertion failure");
+    assert_eq!(failure.code, "location_rejected");
+
+    // 2. Round 1 (HEAD) returns 405 (valid 200..500 warm-up), Round 2 (GET) returns
+    // 302 without rejected Location -> fails with status_mismatch.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com/intl/zh-TW/\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let err = exchange_http1_with_assertion(
+        &mut client,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(assertion_failure(&err).unwrap().code, "status_mismatch");
+
+    // 3. Round 1 (HEAD) returns 200, then server closes before Round 2 (GET):
+    // when an assertion is active, must NOT fall back to Round 1 warm sample.
+    let addr = spawn_close_after_response_server().await;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let err = exchange_http1_with_assertion(
+        &mut stream,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    assert!(assertion_failure(&err).is_none());
+
+    // 4. Clean Round 2 (GET 200) passes without reading body.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    exchange_http1_with_assertion(
+        &mut client,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .expect("clean GET 200 passes without body read");
+}

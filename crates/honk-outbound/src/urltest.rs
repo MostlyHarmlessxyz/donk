@@ -27,7 +27,10 @@ use crate::group::{
 use crate::proxy::{AsyncReadWrite, ProxyRegistry, ProxyStream, TcpOutbound};
 use crate::runtime::SharedRuntimeRegistry;
 use anyhow::{Context, anyhow};
-use honk_config::check::{HttpCheckTarget, decode_health_http_target, decode_http_check_target};
+use honk_config::check::{
+    GroupCheckSpec, HttpCheckTarget, StatusCodeSpec, decode_health_http_target,
+    decode_http_check_target, validate_check_reject_location,
+};
 use honk_config::node::Node;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -36,7 +39,96 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod exchange;
-use exchange::{exchange_http1, exchange_http2, exchange_routed_http1};
+#[cfg(test)]
+use exchange::{exchange_http1, exchange_http2};
+use exchange::{
+    exchange_http1_with_assertion, exchange_http2_with_assertion, exchange_routed_http1,
+};
+
+/// Optional response assertions validated on the measured HTTP probe round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpProbeAssertion {
+    pub expect_status: Option<StatusCodeSpec>,
+    pub reject_location: Option<String>,
+}
+
+/// Typed probe failure when a valid HTTP response violates a configured assertion.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{detail}")]
+pub struct HttpAssertionFailure {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl HttpProbeAssertion {
+    pub fn from_spec(spec: &GroupCheckSpec) -> anyhow::Result<Option<Self>> {
+        if !spec.has_assertions() {
+            return Ok(None);
+        }
+        let expect_status = spec
+            .expect_status
+            .as_deref()
+            .map(|value| {
+                StatusCodeSpec::parse(value).map_err(|_| anyhow!("invalid check_expect_status"))
+            })
+            .transpose()?;
+        let reject_location = spec
+            .reject_location
+            .as_deref()
+            .map(|value| {
+                validate_check_reject_location(value)
+                    .map(str::to_owned)
+                    .map_err(|_| anyhow!("invalid check_reject_location"))
+            })
+            .transpose()?;
+        Ok(Some(Self {
+            expect_status,
+            reject_location,
+        }))
+    }
+
+    pub fn validate(
+        &self,
+        status: http::StatusCode,
+        locations: &[Vec<u8>],
+    ) -> Result<(), HttpAssertionFailure> {
+        if let Some(needle) = self.reject_location.as_deref()
+            && locations
+                .iter()
+                .any(|loc| exchange::contains_ascii_case_insensitive(loc, needle.as_bytes()))
+        {
+            return Err(HttpAssertionFailure {
+                code: "location_rejected",
+                detail: format!("HTTP {} Location matched '{needle}'", status.as_u16()),
+            });
+        }
+        if let Some(expect) = &self.expect_status {
+            if !expect.matches(status.as_u16()) {
+                return Err(HttpAssertionFailure {
+                    code: "status_mismatch",
+                    detail: format!(
+                        "HTTP {} not in expected status {}",
+                        status.as_u16(),
+                        expect.canonical()
+                    ),
+                });
+            }
+        } else if !(200..500).contains(&status.as_u16()) {
+            return Err(HttpAssertionFailure {
+                code: "status_mismatch",
+                detail: format!("bad status code: {status}"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Extract a typed HTTP probe assertion failure from an error chain.
+pub fn assertion_failure(error: &anyhow::Error) -> Option<&HttpAssertionFailure> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HttpAssertionFailure>())
+}
 
 enum HttpProbeMode {
     Warm,
@@ -189,12 +281,25 @@ pub async fn urltest_node(
     url: &str,
     timeout: Duration,
 ) -> anyhow::Result<Duration> {
+    urltest_node_with_assertion(runtime, handler, url, "", None, timeout).await
+}
+
+/// Like [`urltest_node`], with an explicit HTTP method and optional response assertion.
+pub async fn urltest_node_with_assertion(
+    runtime: &Arc<crate::runtime::NodeRuntime>,
+    handler: &dyn TcpOutbound,
+    url: &str,
+    method: &str,
+    assertion: Option<&HttpProbeAssertion>,
+    timeout: Duration,
+) -> anyhow::Result<Duration> {
     let timeout = urltest_timeout(timeout);
-    let request = http_probe_request(url, "")?;
+    let request = http_probe_request(url, method)?;
     urltest_request_impl(
         runtime,
         handler,
         &request,
+        assertion,
         timeout,
         &ProbeCancellation::default(),
     )
@@ -206,6 +311,7 @@ async fn urltest_request_impl(
     runtime: &Arc<crate::runtime::NodeRuntime>,
     handler: &dyn TcpOutbound,
     request: &http::Request<()>,
+    assertion: Option<&HttpProbeAssertion>,
     timeout: Duration,
     cancel: &ProbeCancellation,
 ) -> anyhow::Result<ProbeMeasurement> {
@@ -216,17 +322,22 @@ async fn urltest_request_impl(
     let addr = cancel
         .scope_resolution(resolve_urltest_address(host, port))
         .await?;
-    measure_http_probe(
+    measure_http_probe_with_assertion(
         runtime,
         handler,
         request,
         addr,
         Some(host),
-        timeout,
+        connect_timeout_or(timeout),
         timeout,
         None,
+        assertion,
     )
     .await
+}
+
+fn connect_timeout_or(timeout: Duration) -> Duration {
+    timeout
 }
 
 async fn resolve_urltest_address(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
@@ -393,7 +504,7 @@ async fn urltest_node_in_generation_impl(
             node.id,
             Box::pin(async {
                 warm_http_probe(&runtime, warmable, timeout, timeout, warm_feedback).await?;
-                urltest_request_impl(&runtime, handler, &request, timeout, &cancel).await
+                urltest_request_impl(&runtime, handler, &request, None, timeout, &cancel).await
             }),
         )))
         .await
@@ -441,6 +552,34 @@ pub async fn measure_http_probe(
     timeout: Duration,
     feedback: Option<ScoreFeedback>,
 ) -> anyhow::Result<ProbeMeasurement> {
+    measure_http_probe_with_assertion(
+        runtime,
+        handler,
+        request,
+        addr,
+        target_domain,
+        connect_timeout,
+        timeout,
+        feedback,
+        None,
+    )
+    .await
+}
+
+/// Like [`measure_http_probe`], with optional response assertions validated on
+/// the measured round (disabling warm-up fallback when assertions are active).
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_http_probe_with_assertion(
+    runtime: &Arc<crate::runtime::NodeRuntime>,
+    handler: &dyn TcpOutbound,
+    request: &http::Request<()>,
+    addr: SocketAddr,
+    target_domain: Option<&str>,
+    connect_timeout: Duration,
+    timeout: Duration,
+    feedback: Option<ScoreFeedback>,
+    assertion: Option<&HttpProbeAssertion>,
+) -> anyhow::Result<ProbeMeasurement> {
     measure_http_probe_mode(
         runtime,
         handler,
@@ -451,6 +590,7 @@ pub async fn measure_http_probe(
         timeout,
         feedback,
         false,
+        assertion,
     )
     .await
 }
@@ -466,6 +606,7 @@ async fn measure_http_probe_mode(
     timeout: Duration,
     feedback: Option<ScoreFeedback>,
     cold: bool,
+    assertion: Option<&HttpProbeAssertion>,
 ) -> anyhow::Result<ProbeMeasurement> {
     validate_runtime(runtime)?;
     let target = request_target(request)?;
@@ -502,6 +643,7 @@ async fn measure_http_probe_mode(
                 HttpProbeMode::Warm
             },
             &node.name,
+            assertion,
         )
         .await
     }
@@ -515,7 +657,15 @@ async fn measure_http_probe_mode(
             Ok(elapsed)
         }
         Err(error) => {
-            reporter_error(&reporter, &error);
+            // Policy/region assertion mismatches exclude the member from this
+            // group without penalizing node transport reliability in Score.
+            if assertion_failure(&error).is_some() {
+                if let Some(reporter) = &reporter {
+                    reporter.finish(ScoreOutcome::Cancelled);
+                }
+            } else {
+                reporter_error(&reporter, &error);
+            }
             Err(error)
         }
     }
@@ -538,10 +688,12 @@ pub async fn validate_routed_http_probe(
         timeout,
         HttpProbeMode::Routed,
         "group exit route",
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange_http_probe(
     mut stream: Box<dyn AsyncReadWrite>,
     target: &HttpCheckTarget,
@@ -550,6 +702,7 @@ async fn exchange_http_probe(
     timeout: Duration,
     mode: HttpProbeMode,
     node: &str,
+    assertion: Option<&HttpProbeAssertion>,
 ) -> anyhow::Result<ProbeMeasurement> {
     let cold = !matches!(mode, HttpProbeMode::Warm);
     let routed = matches!(mode, HttpProbeMode::Routed);
@@ -557,7 +710,15 @@ async fn exchange_http_probe(
         if routed {
             return exchange_routed_http1(stream, request, timeout).await;
         }
-        return exchange_http1(&mut stream, request, reporter, timeout, cold).await;
+        return exchange_http1_with_assertion(
+            &mut stream,
+            request,
+            reporter,
+            timeout,
+            cold,
+            assertion,
+        )
+        .await;
     }
     let connector = https_connector()?;
     let mut tls = tokio::time::timeout(timeout, connector.connect(target.host(), stream))
@@ -570,9 +731,14 @@ async fn exchange_http_probe(
         "HTTP probe TLS established"
     );
     match tls.ssl().selected_alpn_protocol() {
-        Some(b"h2") => exchange_http2(tls, request, reporter, timeout, cold).await,
+        Some(b"h2") => {
+            exchange_http2_with_assertion(tls, request, reporter, timeout, cold, assertion).await
+        }
         _ if routed => exchange_routed_http1(tls, request, timeout).await,
-        _ => exchange_http1(&mut tls, request, reporter, timeout, cold).await,
+        _ => {
+            exchange_http1_with_assertion(&mut tls, request, reporter, timeout, cold, assertion)
+                .await
+        }
     }
 }
 
@@ -593,7 +759,7 @@ pub async fn measure_pinned_http_probe(
     timeout: Duration,
 ) -> anyhow::Result<ProbeMeasurement> {
     measure_http_probe_mode(
-        runtime, handler, request, addr, None, timeout, timeout, None, cold,
+        runtime, handler, request, addr, None, timeout, timeout, None, cold, None,
     )
     .await
 }
