@@ -512,6 +512,16 @@ pub struct Group {
     pub exit: Option<String>,
     /// URL for health checks (overrides global tcp_check_url).
     pub check_url: Option<String>,
+    /// HTTP method for group `check_url` probes (overrides `global.tcp_check_http_method`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_http_method: Option<String>,
+    /// Expected HTTP status codes or inclusive ranges for group `check_url` probes (e.g. "200", "200-299").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_expect_status: Option<String>,
+    /// Reject group `check_url` probe responses whose `Location` header contains this substring
+    /// (ASCII case-insensitive).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_reject_location: Option<String>,
     /// Retained interval metadata; runtime checks use the global interval.
     pub check_interval: Option<u64>,
     /// Minimum latency difference (ms) before switching the URLTest selection.
@@ -547,6 +557,9 @@ impl Default for Group {
             final_outbound: None,
             exit: None,
             check_url: None,
+            check_http_method: None,
+            check_expect_status: None,
+            check_reject_location: None,
             check_interval: None,
             tolerance: default_tolerance(),
             idle_timeout: None,
@@ -618,6 +631,12 @@ impl<'de> Deserialize<'de> for Group {
             #[serde(default)]
             check_url: Option<String>,
             #[serde(default)]
+            check_http_method: Option<String>,
+            #[serde(default)]
+            check_expect_status: Option<String>,
+            #[serde(default)]
+            check_reject_location: Option<String>,
+            #[serde(default)]
             check_interval: Option<u64>,
             #[serde(default)]
             tolerance: Option<u64>,
@@ -641,6 +660,9 @@ impl<'de> Deserialize<'de> for Group {
             final_outbound: wire.final_outbound,
             exit: wire.exit,
             check_url: wire.check_url,
+            check_http_method: wire.check_http_method,
+            check_expect_status: wire.check_expect_status,
+            check_reject_location: wire.check_reject_location,
             check_interval: wire.check_interval,
             tolerance: wire.tolerance.unwrap_or_else(default_tolerance),
             idle_timeout: wire.idle_timeout,
@@ -658,6 +680,31 @@ impl<'de> Deserialize<'de> for Group {
 impl Group {
     pub(crate) const INVALID_ICON: &'static str =
         "icon must be an absolute http(s) URL or data URI of at most 2048 characters";
+    pub(crate) const INVALID_CHECK_METHOD: &'static str =
+        "check_http_method must be a valid HTTP method token (at most 16 bytes)";
+    pub(crate) const INVALID_CHECK_EXPECT_STATUS: &'static str =
+        "check_expect_status must be comma-separated HTTP status codes or ranges in 100..=599";
+    pub(crate) const INVALID_CHECK_REJECT_LOCATION: &'static str = "check_reject_location must be a non-empty string of at most 256 bytes without control characters";
+    pub(crate) const CHECK_OPTION_REQUIRES_URL: &'static str =
+        "group check option requires check_url to be set";
+
+    /// Effective custom HTTP check specification when `check_url` is configured.
+    pub fn check_spec(&self) -> Option<crate::check::GroupCheckSpec> {
+        let url = self.check_url.as_deref()?;
+        Some(crate::check::GroupCheckSpec {
+            url: url.to_owned(),
+            http_method: self
+                .check_http_method
+                .as_deref()
+                .and_then(|m| crate::check::normalize_http_check_method(m).ok()),
+            expect_status: self
+                .check_expect_status
+                .as_deref()
+                .and_then(|s| crate::check::StatusCodeSpec::parse(s).ok())
+                .map(|spec| spec.canonical()),
+            reject_location: self.check_reject_location.clone(),
+        })
+    }
 
     pub fn valid_icon(value: &str) -> bool {
         if value.chars().count() > 2048

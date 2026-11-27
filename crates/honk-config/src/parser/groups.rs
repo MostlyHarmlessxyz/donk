@@ -43,10 +43,17 @@ pub(super) fn parse_group_section(
             };
             for child in segment.body().into_iter().flatten() {
                 if let Some(header) = read::block_header(&child)
-                    && let Some(field) =
-                        ["icon", "tolerance", "idle_timeout", "interrupt_connections"]
-                            .into_iter()
-                            .find(|field| header.raw().trim_end_matches(':').trim() == *field)
+                    && let Some(field) = [
+                        "icon",
+                        "tolerance",
+                        "idle_timeout",
+                        "interrupt_connections",
+                        "check_http_method",
+                        "check_expect_status",
+                        "check_reject_location",
+                    ]
+                    .into_iter()
+                    .find(|field| header.raw().trim_end_matches(':').trim() == *field)
                 {
                     return Err(group_scalar_error(
                         header,
@@ -115,6 +122,41 @@ pub(super) fn parse_group_section(
             if let Some(value) = fields.get("check_url").copied() {
                 group.check_url = Some(value.raw().to_owned());
             }
+            if let Some(value) = fields.get("check_http_method").copied() {
+                let method =
+                    crate::check::normalize_http_check_method(value.raw()).map_err(|_| {
+                        group_scalar_error(
+                            value,
+                            index,
+                            "check_http_method",
+                            Group::INVALID_CHECK_METHOD,
+                        )
+                    })?;
+                group.check_http_method = Some(method);
+            }
+            if let Some(value) = fields.get("check_expect_status").copied() {
+                let spec = crate::check::StatusCodeSpec::parse(value.raw()).map_err(|_| {
+                    group_scalar_error(
+                        value,
+                        index,
+                        "check_expect_status",
+                        Group::INVALID_CHECK_EXPECT_STATUS,
+                    )
+                })?;
+                group.check_expect_status = Some(spec.canonical());
+            }
+            if let Some(value) = fields.get("check_reject_location").copied() {
+                let pattern =
+                    crate::check::validate_check_reject_location(value.raw()).map_err(|_| {
+                        group_scalar_error(
+                            value,
+                            index,
+                            "check_reject_location",
+                            Group::INVALID_CHECK_REJECT_LOCATION,
+                        )
+                    })?;
+                group.check_reject_location = Some(pattern.to_owned());
+            }
             if let Some(value) = fields.get("icon").copied() {
                 if !Group::valid_icon(value.raw()) {
                     return Err(
@@ -165,13 +207,16 @@ pub(super) fn parse_group_section(
     Ok(groups)
 }
 
-const GROUP_KEYS: [&str; 10] = [
+const GROUP_KEYS: [&str; 13] = [
     "filter",
     "policy",
     "final",
     "exit",
     "default",
     "check_url",
+    "check_http_method",
+    "check_expect_status",
+    "check_reject_location",
     "icon",
     "tolerance",
     "idle_timeout",

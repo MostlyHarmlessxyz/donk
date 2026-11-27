@@ -198,3 +198,123 @@ pub fn valid_syslog_header_field(value: &str, max_bytes: usize) -> bool {
         && value.len() <= max_bytes
         && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
+
+/// Maximum byte length for `group.check_reject_location`.
+pub const MAX_CHECK_REJECT_LOCATION_BYTES: usize = 256;
+
+/// Parsed HTTP status expectation (`check_expect_status`): comma-separated
+/// status codes or inclusive `start-end` ranges within `100..=599`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusCodeSpec {
+    ranges: Vec<(u16, u16)>,
+}
+
+impl StatusCodeSpec {
+    pub fn parse(value: &str) -> Result<Self, InvalidCheckTarget> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(InvalidCheckTarget);
+        }
+        let mut ranges = Vec::new();
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(InvalidCheckTarget);
+            }
+            let (start, end) = match part.split_once('-') {
+                Some((lo, hi)) => {
+                    let lo = parse_http_status(lo.trim())?;
+                    let hi = parse_http_status(hi.trim())?;
+                    if lo > hi {
+                        return Err(InvalidCheckTarget);
+                    }
+                    (lo, hi)
+                }
+                None => {
+                    let code = parse_http_status(part)?;
+                    (code, code)
+                }
+            };
+            ranges.push((start, end));
+        }
+        Ok(Self { ranges })
+    }
+
+    pub fn matches(&self, status: u16) -> bool {
+        self.ranges
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&status))
+    }
+
+    pub fn canonical(&self) -> String {
+        self.ranges
+            .iter()
+            .map(|&(lo, hi)| {
+                if lo == hi {
+                    lo.to_string()
+                } else {
+                    format!("{lo}-{hi}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn parse_http_status(value: &str) -> Result<u16, InvalidCheckTarget> {
+    if value.len() != 3 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(InvalidCheckTarget);
+    }
+    let code = value.parse::<u16>().map_err(|_| InvalidCheckTarget)?;
+    if (100..=599).contains(&code) {
+        Ok(code)
+    } else {
+        Err(InvalidCheckTarget)
+    }
+}
+
+/// Validate and normalize a per-group `check_http_method` token to ASCII uppercase.
+pub fn normalize_http_check_method(value: &str) -> Result<String, InvalidCheckTarget> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 {
+        return Err(InvalidCheckTarget);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    http::Method::from_bytes(upper.as_bytes()).map_err(|_| InvalidCheckTarget)?;
+    Ok(upper)
+}
+
+/// Validate `group.check_reject_location`: non-empty, bounded, no ASCII control bytes.
+pub fn validate_check_reject_location(value: &str) -> Result<&str, InvalidCheckTarget> {
+    if value.is_empty()
+        || value.len() > MAX_CHECK_REJECT_LOCATION_BYTES
+        || value.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(InvalidCheckTarget);
+    }
+    Ok(value)
+}
+
+/// Complete custom HTTP health-check specification for a group.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupCheckSpec {
+    pub url: String,
+    pub http_method: Option<String>,
+    pub expect_status: Option<String>,
+    pub reject_location: Option<String>,
+}
+
+impl GroupCheckSpec {
+    pub fn plain(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            http_method: None,
+            expect_status: None,
+            reject_location: None,
+        }
+    }
+
+    pub fn has_assertions(&self) -> bool {
+        self.expect_status.is_some() || self.reject_location.is_some()
+    }
+}
