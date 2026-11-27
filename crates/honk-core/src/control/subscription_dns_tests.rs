@@ -1203,3 +1203,349 @@ async fn retired_socks_health_relay_keeps_dns_authority() {
     );
     socks_task.abort();
 }
+
+#[tokio::test]
+async fn subtag_race_group_and_imported_dialer_proxy_chain_resolve_scoped_node_hosts() {
+    let fast_refused_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fast_refused_addr = fast_refused_sock.local_addr().unwrap();
+    let refused_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((len, peer)) = fast_refused_sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let mut reply = buf[..len].to_vec();
+            reply[2] = 0x81;
+            reply[3] = 0x85;
+            let _ = fast_refused_sock.send_to(&reply, peer).await;
+        }
+    });
+
+    let fast_tc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_tc_addr = fast_tc_listener.local_addr().unwrap();
+    let tc_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = fast_tc_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                while let Ok(len) = stream.read_u16().await {
+                    let mut query = vec![0u8; usize::from(len)];
+                    stream.read_exact(&mut query).await.unwrap();
+                    let ctx = crate::dns::query::QueryContext::parse(&query).unwrap();
+                    let mut reply = crate::dns::forwarder::make_empty_response(&query, &ctx);
+                    reply[2] |= 0x02;
+                    if ctx.qtype().unwrap().get() == 1 {
+                        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+                        reply.extend_from_slice(&[
+                            0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 99,
+                        ]);
+                    }
+                    let _ = stream.write_u16(reply.len() as u16).await;
+                    let _ = stream.write_all(&reply).await;
+                }
+            });
+        }
+    });
+
+    let fast_badvers_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fast_badvers_addr = fast_badvers_sock.local_addr().unwrap();
+    let badvers_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((len, peer)) = fast_badvers_sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let ctx = crate::dns::query::QueryContext::parse(&buf[..len]).unwrap();
+            let mut reply = crate::dns::forwarder::make_empty_response(&buf[..len], &ctx);
+            reply[10..12].copy_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0x01, 0x00, 0x00, 0x00, 0, 0]);
+            let _ = fast_badvers_sock.send_to(&reply, peer).await;
+        }
+    });
+
+    let valid_direct_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let valid_direct_addr = valid_direct_sock.local_addr().unwrap();
+    let valid_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((len, peer)) = valid_direct_sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let query = buf[..len].to_vec();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let ctx = crate::dns::query::QueryContext::parse(&query).unwrap();
+            let mut reply = crate::dns::forwarder::make_empty_response(&query, &ctx);
+            if ctx.qtype().unwrap().get() == 1 {
+                reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 4]);
+            }
+            let _ = valid_direct_sock.send_to(&reply, peer).await;
+        }
+    });
+
+    let servfail_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let servfail_addr = servfail_sock.local_addr().unwrap();
+    let servfail_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((len, peer)) = servfail_sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let mut reply = buf[..len].to_vec();
+            reply[2] = 0x81;
+            reply[3] = 0x82;
+            let _ = servfail_sock.send_to(&reply, peer).await;
+        }
+    });
+
+    let slow_malformed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_malformed_addr = slow_malformed_listener.local_addr().unwrap();
+    let malformed_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = slow_malformed_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                while let Ok(len) = stream.read_u16().await {
+                    let mut query = vec![0u8; usize::from(len)];
+                    stream.read_exact(&mut query).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = stream.write_u16(2).await;
+                    let _ = stream.write_all(&[0xde, 0xad]).await;
+                }
+            });
+        }
+    });
+
+    let imported_dns = dns(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let unconfigured_bootstrap = dns(Ipv4Addr::new(127, 0, 0, 98)).await;
+
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = echo.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let n = s.read(&mut buf).await.unwrap();
+                s.write_all(&buf[..n]).await.unwrap();
+            });
+        }
+    });
+
+    let raced_hop = socks5_tcp_relay("127.0.0.4:0", None).await;
+    let exit_hop = socks5_tcp_relay("127.0.0.3:0", None).await;
+    let entry_hop = socks5_tcp_relay(
+        "127.0.0.2:0",
+        Some(("exit.imported.test", exit_hop.address)),
+    )
+    .await;
+
+    let clash_yaml = format!(
+        "proxies:\n\
+         \x20 - name: raced-edge\n\
+         \x20   type: socks5\n\
+         \x20   server: edge.raced.airport.test\n\
+         \x20   port: {}\n\
+         \x20 - name: broken-edge\n\
+         \x20   type: socks5\n\
+         \x20   server: edge.broken.airport.test\n\
+         \x20   port: {}\n\
+         \x20 - name: front\n\
+         \x20   type: socks5\n\
+         \x20   server: entry.imported.test\n\
+         \x20   port: {}\n\
+         \x20 - name: chained-exit\n\
+         \x20   type: socks5\n\
+         \x20   server: exit.imported.test\n\
+         \x20   port: {}\n\
+         \x20   dialer-proxy: front\n\
+         dns:\n\
+         \x20 ipv6: false\n\
+         \x20 nameserver:\n\
+         \x20   - 'udp://{}'\n",
+        raced_hop.address.port(),
+        raced_hop.address.port(),
+        entry_hop.address.port(),
+        exit_hop.address.port(),
+        imported_dns.address,
+    );
+    let source = Arc::new(parking_lot::RwLock::new(clash_yaml));
+    let http = subscription_http(source).await;
+
+    let mut config = honk_config::parser::parse_dae_config(&format!(
+        "global {{\n\
+         \x20 nfqueue_enable: false\n\
+         \x20 bootstrap_resolver: '{}'\n\
+         }}\n\
+         subscription {{\n\
+         \x20 airport: 'http://{}/sub' {{\n\
+         \x20   route: direct\n\
+         \x20   import_dns: true\n\
+         \x20 }}\n\
+         }}\n\
+         dns {{\n\
+         \x20 ipversion_prefer: 4\n\
+         \x20 upstream {{\n\
+         \x20   fast_refused: 'udp://{}' -> direct\n\
+         \x20   fast_tc: 'tcp://{}' -> direct\n\
+         \x20   fast_badvers: 'udp://{}' -> direct\n\
+         \x20   valid_direct: 'udp://{}' -> direct\n\
+         \x20   sf_direct: 'udp://{}' -> direct\n\
+         \x20   bad_direct: 'tcp://{}' -> direct\n\
+         \x20   domestic: race(fast_refused, fast_tc, fast_badvers, valid_direct)\n\
+         \x20   broken_race: race(sf_direct, bad_direct)\n\
+         \x20 }}\n\
+         \x20 routing {{\n\
+         \x20   request {{\n\
+         \x20     subtag(airport) && qname(suffix: raced.airport.test) -> domestic\n\
+         \x20     subtag(airport) && qname(suffix: broken.airport.test) -> broken_race\n\
+         \x20     fallback: valid_direct\n\
+         \x20   }}\n\
+         \x20 }}\n\
+         }}\n",
+        unconfigured_bootstrap.address,
+        http.address,
+        fast_refused_addr,
+        fast_tc_addr,
+        fast_badvers_addr,
+        valid_direct_addr,
+        servfail_addr,
+        slow_malformed_addr,
+    ))
+    .unwrap();
+    config.dns.strategy = honk_config::dns::DnsStrategy::Ipv4Only;
+    config.ensure_builtin_nodes();
+    config.validate_detailed().unwrap();
+    let sub = config.subscriptions[0].clone();
+
+    let mut initial = Config::default();
+    initial.global.nfqueue_enable = false;
+    initial.global.bootstrap_resolver = unconfigured_bootstrap.address.to_string();
+    initial.ensure_builtin_nodes();
+    let cp = control_plane(initial);
+    let mut authorizations =
+        crate::subscription::SubscriptionAuthorizations::new(&config.subscriptions).unwrap();
+    let sighup = cp
+        .apply_sighup_config(
+            config,
+            Vec::new(),
+            &super::DrainTracker::new(),
+            &mut authorizations,
+            #[cfg(feature = "native-api")]
+            None,
+            #[cfg(feature = "native-api")]
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(sighup.accepted());
+    let manager = crate::subscription::SubscriptionManager::new().unwrap();
+    let (content, _, _) = manager.fetch_content(&sub, &mut Vec::new()).await.unwrap();
+    cp.merge_subscription_nodes(sub.id, content, Vec::new())
+        .await;
+
+    let active = cp.config.read().await.clone();
+    let raced_id = active
+        .nodes
+        .iter()
+        .find(|n| n.name == "raced-edge")
+        .unwrap()
+        .id;
+    let broken_id = active
+        .nodes
+        .iter()
+        .find(|n| n.name == "broken-edge")
+        .unwrap()
+        .id;
+    let chain_id = active
+        .nodes
+        .iter()
+        .find(|n| n.name == "chained-exit")
+        .unwrap()
+        .id;
+    let generation = cp.runtime_registry.read().clone();
+
+    let mut raced_stream = cp
+        .proxy_registry
+        .dial_runtime(
+            generation.clone(),
+            raced_id,
+            echo_addr,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("subtag() -> race(...) must expand physical members and beat REFUSED/TC=1/BADVERS");
+    raced_stream.stream.write_all(b"raced-ok").await.unwrap();
+    let mut raced_reply = [0u8; 8];
+    raced_stream
+        .stream
+        .read_exact(&mut raced_reply)
+        .await
+        .unwrap();
+    assert_eq!(&raced_reply, b"raced-ok");
+
+    let broken_err = generation
+        .resolve_node_host(broken_id, "edge.broken.airport.test")
+        .await
+        .expect_err("all-failing race group must fail closed");
+    assert!(
+        broken_err.to_string().contains("rcode 2"),
+        "SERVFAIL fallback must take precedence over later malformed wire, got: {broken_err}"
+    );
+
+    let mut chain_stream = cp
+        .proxy_registry
+        .dial_runtime(
+            generation,
+            chain_id,
+            echo_addr,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("imported dialer-proxy chain must resolve hops[0] via subscription imported_dns");
+    chain_stream.stream.write_all(b"chain-ok").await.unwrap();
+    let mut chain_reply = [0u8; 8];
+    chain_stream
+        .stream
+        .read_exact(&mut chain_reply)
+        .await
+        .unwrap();
+    assert_eq!(&chain_reply, b"chain-ok");
+
+    assert!(
+        imported_dns
+            .requests
+            .lock()
+            .iter()
+            .any(|q| q == "entry.imported.test"),
+        "entry hop was not resolved via imported_dns"
+    );
+    assert!(
+        !imported_dns
+            .requests
+            .lock()
+            .iter()
+            .any(|q| q == "exit.imported.test"),
+        "tunnel exit hop must be resolved remotely over hops[0], not locally"
+    );
+    assert!(
+        unconfigured_bootstrap.requests.lock().is_empty(),
+        "scoped lookups must not leak to global bootstrap: {:?}",
+        unconfigured_bootstrap.requests.lock()
+    );
+    assert_eq!(entry_hop.requests.lock().as_slice(), ["exit.imported.test"]);
+
+    refused_task.abort();
+    tc_task.abort();
+    badvers_task.abort();
+    valid_task.abort();
+    servfail_task.abort();
+    malformed_task.abort();
+    echo_task.abort();
+}

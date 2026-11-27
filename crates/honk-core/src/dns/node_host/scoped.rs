@@ -342,6 +342,15 @@ impl ScopedDns {
         if !policy.claim.tags.is_empty() && router.has_node_rules() {
             not_instrumented();
             if let Some(upstream) = router.select_node_upstream(host, &policy.claim.tags) {
+                if let Ok(tag) = crate::dns::planner::UpstreamTag::new(upstream)
+                    && let Some(members) = forwarder.upstream_groups.get(&tag)
+                {
+                    let names: Vec<String> = members
+                        .iter()
+                        .map(|member| member.as_str().to_owned())
+                        .collect();
+                    return resolve_pool(&self.main, &names, host, self.strategy, None).await;
+                }
                 return resolve_pool(
                     &self.main,
                     &[upstream.to_owned()],
@@ -396,38 +405,61 @@ async fn batch(
     qtype: u16,
 ) -> anyhow::Result<Vec<IpAddr>> {
     let query = build_dns_query(host, qtype);
-    let context = crate::dns::query::QueryContext::parse(&query)?;
+    let context = crate::dns::query::QueryContext::parse_with_profile(
+        &query,
+        crate::dns::query::IngressProfile::Udp {
+            advertised_size: 512,
+        },
+    )?;
     let mut queries = names
         .iter()
         .map(|name| pool.query(name, &query))
         .collect::<FuturesUnordered<_>>();
-    let mut error = anyhow::anyhow!("node DNS has no upstream");
+    let mut best_truncated: Option<anyhow::Error> = None;
+    let mut best_servfail: Option<anyhow::Error> = None;
+    let mut best_error_rcode: Option<anyhow::Error> = None;
+    let mut best_invalid: Option<anyhow::Error> = None;
+    let mut last_error: Option<anyhow::Error> = None;
     while let Some(result) = queries.next().await {
         match result {
             Ok(response) => {
-                let rcode = crate::dns::response::ResponseTemplate::check(&context, &response)
-                    .and_then(|()| crate::dns::response::response_rcode(&response));
-                let rcode = match rcode {
-                    Ok(rcode) => rcode,
-                    Err(cause) => {
-                        error = cause.into();
-                        continue;
+                match crate::dns::response::checked_response_rcode(Some(&context), &response) {
+                    Ok(0) if !crate::dns::response::is_truncated(&response) => {
+                        return Ok(extract_answer_ips(&response));
                     }
-                };
-                match rcode {
-                    0 => return Ok(extract_answer_ips(&response)),
-                    3 => return Ok(Vec::new()),
-                    _ => {
-                        error = anyhow::anyhow!("node DNS upstream returned rcode {rcode}");
-                        continue;
+                    Ok(3) if !crate::dns::response::is_truncated(&response) => {
+                        return Ok(Vec::new());
+                    }
+                    Ok(rcode @ (0 | 3)) => {
+                        best_truncated.get_or_insert_with(|| {
+                            anyhow::anyhow!("node DNS upstream returned truncated rcode {rcode}")
+                        });
+                    }
+                    Ok(2) => {
+                        best_servfail.get_or_insert_with(|| {
+                            anyhow::anyhow!("node DNS upstream returned rcode 2")
+                        });
+                    }
+                    Ok(rcode) => {
+                        best_error_rcode.get_or_insert_with(|| {
+                            anyhow::anyhow!("node DNS upstream returned rcode {rcode}")
+                        });
+                    }
+                    Err(cause) => {
+                        best_invalid.get_or_insert_with(|| cause.into());
                     }
                 }
             }
             Err(cause) if honk_outbound::proxy::is_packet_rejection(&cause) => return Err(cause),
-            Err(cause) => error = cause,
+            Err(cause) => last_error = Some(cause),
         }
     }
-    Err(error)
+    Err(best_truncated
+        .or(best_servfail)
+        .or(best_error_rcode)
+        .or(last_error)
+        .or(best_invalid)
+        .unwrap_or_else(|| anyhow::anyhow!("node DNS has no upstream")))
 }
 
 async fn resolve_pool(

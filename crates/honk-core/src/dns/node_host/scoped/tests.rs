@@ -139,6 +139,7 @@ fn generation(
             Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
             Arc::clone(&router),
         )
+        .with_configured_upstreams(&config.dns)
         .with_strategy(config.dns.strategy),
     );
     let dns = prepare(config, pool, router, &budget).unwrap();
@@ -515,6 +516,7 @@ fn generation_with_hosts(
             Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
             Arc::clone(&router),
         )
+        .with_configured_upstreams(&config.dns)
         .with_strategy(config.dns.strategy)
         .with_hosts_snapshot(hosts),
     );
