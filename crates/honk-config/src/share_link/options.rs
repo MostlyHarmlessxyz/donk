@@ -137,9 +137,11 @@ pub(super) fn parse_query(
                 "REALITY parameters are unsupported in encoded VMess links".into(),
             )));
         }
-        if query.get("alterId").is_some_and(|value| value != "0") {
+        if let Some(value) = query.get("alterId")
+            && value.parse::<u16>().is_err()
+        {
             return Err(legacy(ConfigError::Parse(
-                "unsupported VMess share-link option".into(),
+                "invalid VMess alterId option".into(),
             )));
         }
     }
@@ -453,6 +455,11 @@ pub(super) fn apply_protocol(
             .map_err(|reason| legacy(ConfigError::Parse(reason.into())))?
             .map(str::to_owned)
             .or_else(|| config.encryption.take());
+            if let Some(value) = query.get("alterId") {
+                config.alter_id = value
+                    .parse::<u16>()
+                    .map_err(|_| legacy(ConfigError::Parse("invalid VMess alterId option".into())))?;
+            }
         }
         OutboundConfig::Vless(config) => apply_vless(config, query, source)?,
         OutboundConfig::Hysteria2(config) => {

@@ -180,7 +180,7 @@ fn reporter_success(reporter: &Option<ScoreReporter>) {
 pub const DEFAULT_URLTEST_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// Default per-node measurement timeout.
-pub const DEFAULT_URLTEST_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_URLTEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Build a request from one of the canonical HTTP check target decoders.
 ///
@@ -273,7 +273,7 @@ pub fn set_urltest_resolver(hook: UrltestResolver) {
     *URLTEST_RESOLVER.write() = Some(hook);
 }
 
-pub const URLTEST_MAX_CONCURRENT: usize = 10;
+pub const URLTEST_MAX_CONCURRENT: usize = 32;
 
 pub async fn urltest_node(
     runtime: &Arc<crate::runtime::NodeRuntime>,

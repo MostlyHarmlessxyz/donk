@@ -497,6 +497,39 @@ impl AliveDialerSet {
         }
     }
 
+    /// Retain the exact typed sample for a manual probe of a node present in
+    /// the active configuration, including subscription nodes not assigned to
+    /// any group (which are intentionally excluded from periodic health checks).
+    pub fn complete_config_node_probe(
+        &self,
+        ticket: &ProbeTicket,
+        observation: HealthObservation,
+    ) -> bool {
+        let Some(epoch) = ticket.group_epoch else {
+            return false;
+        };
+        if ticket.registration.is_some() || ticket.node == honk_config::config::DIRECT_NODE_ID {
+            return self.retain_health_observation(
+                ticket.node,
+                ticket.registration.as_ref(),
+                Some(epoch),
+                observation,
+            );
+        }
+        let registered = self.registered.read();
+        if registered.nodes.contains_key(&ticket.node) {
+            return false;
+        }
+        let mut retained = self.health_observations.write();
+        let Some(retained) = retained.as_mut() else {
+            return false;
+        };
+        if retained.epoch != Some(epoch) {
+            return false;
+        }
+        Self::store_node_observation(retained, ticket.node, observation)
+    }
+
     /// Read completed global checks only; custom group targets remain separate.
     pub fn health_observations(&self, node: Uuid) -> Vec<HealthObservation> {
         self.health_samples(node)
@@ -552,6 +585,14 @@ impl AliveDialerSet {
         if required_epoch.is_some_and(|epoch| retained.epoch != Some(epoch)) {
             return false;
         }
+        Self::store_node_observation(retained, node, observation)
+    }
+
+    fn store_node_observation(
+        retained: &mut HealthHistory,
+        node: Uuid,
+        observation: HealthObservation,
+    ) -> bool {
         // The enum-only key bounds retention independently of probe targets.
         let observations = retained.nodes.entry(node).or_default();
         if let Some(previous) = observations

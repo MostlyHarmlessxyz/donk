@@ -319,6 +319,10 @@ fn apply_protocol(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str
         OutboundConfig::Vmess(config) => {
             config.uuid = yaml_text_alias(mapping, &["uuid"])?.or(password);
             config.encryption = fields::vmess_cipher_alias(mapping, &["encryption", "cipher"])?;
+            config.alter_id = fields::u64_alias(mapping, &["alterId", "alter_id", "aid"])?
+                .map(|value| u16::try_from(value).map_err(|_| "VMess alterId out of range"))
+                .transpose()?
+                .unwrap_or(0);
         }
         OutboundConfig::Vless(config) => {
             config.uuid = yaml_text_alias(mapping, &["uuid"])?.or(password);

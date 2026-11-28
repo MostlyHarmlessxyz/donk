@@ -303,8 +303,7 @@ struct VmessLinkJson {
     port: Option<serde_json::Value>,
     /// User UUID.
     id: Option<String>,
-    /// AlterId — accepted for compatibility; AEAD (alterId=0) is assumed.
-    #[allow(dead_code)]
+    /// AlterId (`0` = AEAD, `>= 1` = legacy MD5 VMess).
     aid: Option<serde_json::Value>,
     /// Cipher (`scy` in newer links, `security` in older ones).
     scy: Option<String>,
@@ -404,6 +403,22 @@ impl VmessLinkJson {
                 .unwrap_or_else(|| format!("vmess-{}", host)),
             outbound: crate::node::OutboundConfig::Vmess(crate::node::VmessConfig {
                 uuid: Some(id),
+                alter_id: match self.aid.take() {
+                    None | Some(serde_json::Value::Null) => 0,
+                    Some(serde_json::Value::Number(n)) => n
+                        .as_u64()
+                        .and_then(|v| u16::try_from(v).ok())
+                        .ok_or_else(|| {
+                            ConfigError::Parse("invalid vmess link: bad alterId".into())
+                        })?,
+                    Some(serde_json::Value::String(s)) if s.trim().is_empty() => 0,
+                    Some(serde_json::Value::String(s)) => s.trim().parse::<u16>().map_err(|_| {
+                        ConfigError::Parse("invalid vmess link: bad alterId".into())
+                    })?,
+                    Some(_) => {
+                        return Err(ConfigError::Parse("invalid vmess link: bad alterId".into()));
+                    }
+                },
                 encryption: vmess_cipher(
                     self.scy
                         .iter()

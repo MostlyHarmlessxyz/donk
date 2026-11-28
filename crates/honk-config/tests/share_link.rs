@@ -2029,7 +2029,7 @@ fn shadowrocket_vmess_rejects_bad_authorities_and_conflicts() {
     }
     for query in [
         "tls=2",
-        "alterId=1",
+        "alterId=not-a-number",
         "obfs=http",
         "obfs=websocket&type=grpc",
         "allowInsecure=maybe",
@@ -2044,6 +2044,8 @@ fn shadowrocket_vmess_rejects_bad_authorities_and_conflicts() {
             "{query}"
         );
     }
+    let legacy = Node::from_share_link(&format!("vmess://{}?alterId=1", b64(valid))).unwrap();
+    assert_eq!(legacy.vmess().unwrap().alter_id, 1);
     assert!(Node::from_share_link("vmess://!!!").is_err());
 }
 

@@ -157,11 +157,16 @@ fn normalize_vmess(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &
     {
         put(&mut proxy, "cipher", Value::String(cipher.into()));
     }
-    if source
-        .remove("alter_id")
-        .is_some_and(|value| !matches!(value, Value::Null) && value.as_u64() != Some(0))
+    if let Some(value) = source.remove("alter_id")
+        && !matches!(value, Value::Null)
     {
-        return Err("legacy sing-box VMess alter IDs are unsupported");
+        let aid = value
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or("invalid sing-box VMess alter_id")?;
+        if aid > 0 {
+            put(&mut proxy, "alterId", Value::Number(aid.into()));
+        }
     }
     for (key, error) in [
         (

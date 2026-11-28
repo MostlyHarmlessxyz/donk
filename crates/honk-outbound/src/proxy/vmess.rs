@@ -1,4 +1,5 @@
-//! VMess AEAD outbound handler (alterId = 0).
+//! VMess outbound handler: supports both AEAD (`alterId = 0`) and legacy MD5
+//! (`alterId >= 1`) handshakes with AES-128-GCM chunked body framing.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use async_trait::async_trait;
@@ -36,6 +37,8 @@ const SECURITY_AES128_GCM: u8 = 0x03;
 const CMD_TCP: u8 = 0x01;
 /// Suffix for cmd_key derivation (`vmess.Account.ID.CmdKey`).
 const CMD_KEY_SUFFIX: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
+/// Salt for iterative legacy alterId UUID derivation (`vmess.NewAlterIDs`).
+const ALTER_ID_SALT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
 /// Seed of the chained KDF (`aead/kdf.go` KDFSaltConstVMessAEADKDF).
 const KDF_SALT_SEED: &[u8] = b"VMess AEAD KDF";
 const KDF_SALT_AUTH_ID: &[u8] = b"AES Auth ID Encryption";
@@ -157,30 +160,38 @@ struct Session {
     resp_key: [u8; 16],
     resp_iv: [u8; 16],
     resp_header: u8,
+    legacy: bool,
     ambiguous_header_io: bool,
 }
 
 impl Session {
-    fn new(ambiguous_header_io: bool) -> Self {
+    fn with_mode(ambiguous_header_io: bool, legacy: bool) -> Self {
         let mut rng = rand::rng();
         let mut req_key = [0u8; 16];
         let mut req_iv = [0u8; 16];
         rng.fill_bytes(&mut req_key);
         rng.fill_bytes(&mut req_iv);
         // Response body keys derive from the request keys
-        // (encoding/client.go NewClientSession).
-        let resp_key: [u8; 16] = Sha256::digest(req_key)[..16]
-            .try_into()
-            .expect("sha256 > 16");
-        let resp_iv: [u8; 16] = Sha256::digest(req_iv)[..16]
-            .try_into()
-            .expect("sha256 > 16");
+        // (encoding/client.go NewClientSession): SHA-256 for AEAD, MD5 for legacy.
+        let (resp_key, resp_iv): ([u8; 16], [u8; 16]) = if legacy {
+            (Md5::digest(req_key).into(), Md5::digest(req_iv).into())
+        } else {
+            (
+                Sha256::digest(req_key)[..16]
+                    .try_into()
+                    .expect("sha256 > 16"),
+                Sha256::digest(req_iv)[..16]
+                    .try_into()
+                    .expect("sha256 > 16"),
+            )
+        };
         Self {
             req_key,
             req_iv,
             resp_key,
             resp_iv,
             resp_header: rng.random(),
+            legacy,
             ambiguous_header_io,
         }
     }
@@ -487,8 +498,55 @@ impl VmessHandler {
         )
     }
 
+    /// Derive the `n`-th legacy alterId UUID iteratively (`vmess.NewAlterIDs`).
+    fn derive_alter_id(primary: &[u8; 16], step: u16) -> [u8; 16] {
+        let mut current = *primary;
+        for _ in 0..step {
+            let mut h = Md5::new();
+            h.update(current);
+            h.update(ALTER_ID_SALT);
+            current = h.finalize().into();
+        }
+        current
+    }
+
+    fn hmac_md5(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
+        use hmac::Mac;
+        let mut mac = <hmac::Hmac<Md5>>::new_from_slice(key).expect("HMAC key length is free");
+        mac.update(msg);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Legacy VMess header IV: `MD5(ts_be || ts_be || ts_be || ts_be)`.
+    fn legacy_header_iv(ts_bytes: &[u8; 8]) -> [u8; 16] {
+        let mut h = Md5::new();
+        for _ in 0..4 {
+            h.update(ts_bytes);
+        }
+        h.finalize().into()
+    }
+
+    /// Legacy VMess request header (`alterId >= 1`):
+    /// `HMAC-MD5(auth_uuid, ts_be) || AES-128-CFB(cmd_key, MD5(ts_be * 4), plain)`.
+    fn seal_legacy_request_header(
+        cmd_key: &[u8; 16],
+        auth_uuid: &[u8; 16],
+        ts: u64,
+        plain: &[u8],
+    ) -> Vec<u8> {
+        let ts_bytes = ts.to_be_bytes();
+        let auth_token = Self::hmac_md5(auth_uuid, &ts_bytes);
+        let iv = Self::legacy_header_iv(&ts_bytes);
+        let encrypted = aes128_cfb_encrypt(cmd_key, &iv, plain);
+        let mut out = Vec::with_capacity(16 + encrypted.len());
+        out.extend_from_slice(&auth_token);
+        out.extend_from_slice(&encrypted);
+        out
+    }
+
     /// Build the request header and return a proxy stream backed by a
-    /// duplex pipe + background relay task.
+    /// duplex pipe + background relay task (AEAD mode, `alterId = 0`).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn perform_handshake(
         uuid_bytes: &[u8],
         stream: Box<dyn AsyncReadWrite>,
@@ -496,16 +554,35 @@ impl VmessHandler {
         target_domain: Option<&str>,
         ambiguous_header_io: bool,
     ) -> anyhow::Result<ProxyStream> {
+        Self::perform_handshake_with_alter_id(
+            uuid_bytes,
+            0,
+            stream,
+            target,
+            target_domain,
+            ambiguous_header_io,
+        )
+    }
+
+    /// Build the request header (AEAD for `alter_id == 0`, legacy MD5 + AES-128-CFB
+    /// for `alter_id > 0`) and return a proxy stream backed by a duplex pipe + relay.
+    fn perform_handshake_with_alter_id(
+        uuid_bytes: &[u8],
+        alter_id: u16,
+        stream: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        ambiguous_header_io: bool,
+    ) -> anyhow::Result<ProxyStream> {
+        let legacy = alter_id > 0;
         let cmd_key = Self::derive_cmd_key(uuid_bytes);
-        let session = Session::new(ambiguous_header_io);
+        let session = Session::with_mode(ambiguous_header_io, legacy);
 
         let mut rng = rand::rng();
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let auth_id = Self::create_auth_id(&cmd_key, ts, rng.random());
-        let conn_nonce: [u8; 8] = rng.random();
         // dice.Roll(16): 0..=15 — the length lives in the high nibble.
         let padding_len: u8 = rng.random_range(0..16);
         let mut padding = vec![0u8; padding_len as usize];
@@ -513,7 +590,18 @@ impl VmessHandler {
 
         let plain =
             Self::build_header_plain(&session, padding_len, &padding, target, target_domain)?;
-        let header_wire = Self::seal_request_header(&cmd_key, &auth_id, &conn_nonce, &plain);
+        let header_wire = if legacy {
+            let primary: [u8; 16] = uuid_bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("VMess UUID must be 16 bytes"))?;
+            let step = rng.random_range(0..=alter_id);
+            let auth_uuid = Self::derive_alter_id(&primary, step);
+            Self::seal_legacy_request_header(&cmd_key, &auth_uuid, ts, &plain)
+        } else {
+            let auth_id = Self::create_auth_id(&cmd_key, ts, rng.random());
+            let conn_nonce: [u8; 8] = rng.random();
+            Self::seal_request_header(&cmd_key, &auth_id, &conn_nonce, &plain)
+        };
 
         Ok(ProxyStream {
             stream: Box::new(VmessStream::start(stream, header_wire, session)?),
@@ -523,9 +611,65 @@ impl VmessHandler {
     }
 }
 
+fn aes128_cfb_encrypt(key: &[u8; 16], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    use aes_gcm::aes::cipher::BlockCipherEncrypt;
+    let cipher = aes_gcm::aes::Aes128::new_from_slice(key).expect("key length");
+    let mut out = Vec::with_capacity(plain.len());
+    let mut feedback = *iv;
+    for chunk in plain.chunks(16) {
+        let mut ks = feedback;
+        cipher.encrypt_block((&mut ks).into());
+        let mut next = [0u8; 16];
+        for (i, &b) in chunk.iter().enumerate() {
+            let c = b ^ ks[i];
+            out.push(c);
+            next[i] = c;
+        }
+        feedback = next;
+    }
+    out
+}
+
+struct Aes128CfbDecrypter {
+    cipher: aes_gcm::aes::Aes128,
+    feedback: [u8; 16],
+    ks: [u8; 16],
+    pos: usize,
+}
+
+impl Aes128CfbDecrypter {
+    fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: aes_gcm::aes::Aes128::new_from_slice(key).expect("key length"),
+            feedback: *iv,
+            ks: [0u8; 16],
+            pos: 16,
+        }
+    }
+
+    fn decrypt_in_place(&mut self, buf: &mut [u8]) {
+        use aes_gcm::aes::cipher::BlockCipherEncrypt;
+        for byte in buf.iter_mut() {
+            if self.pos == 16 {
+                self.ks = self.feedback;
+                self.cipher.encrypt_block((&mut self.ks).into());
+                self.pos = 0;
+            }
+            let ct = *byte;
+            *byte = ct ^ self.ks[self.pos];
+            self.feedback[self.pos] = ct;
+            self.pos += 1;
+        }
+    }
+}
+
 fn uuid(node: &Node) -> anyhow::Result<uuid::Uuid> {
     uuid::Uuid::parse_str(node.vmess().unwrap().uuid.as_deref().unwrap_or(""))
         .map_err(|error| anyhow::anyhow!("invalid VMess UUID: {}", error))
+}
+
+fn alter_id(node: &Node) -> u16 {
+    node.vmess().map_or(0, |config| config.alter_id)
 }
 
 #[async_trait]
@@ -540,7 +684,14 @@ impl TcpOutbound for VmessHandler {
         let uuid = uuid(node)?;
 
         let stream = super::transport::wrap_transport(node, None, connect_timeout).await?;
-        Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, false)
+        Self::perform_handshake_with_alter_id(
+            uuid.as_bytes(),
+            alter_id(node),
+            stream,
+            target,
+            target_domain,
+            false,
+        )
     }
 
     async fn dial_with_tcp(
@@ -554,7 +705,14 @@ impl TcpOutbound for VmessHandler {
         let uuid = uuid(node)?;
 
         let stream = super::transport::wrap_transport(node, Some(tcp), connect_timeout).await?;
-        Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, false)
+        Self::perform_handshake_with_alter_id(
+            uuid.as_bytes(),
+            alter_id(node),
+            stream,
+            target,
+            target_domain,
+            false,
+        )
     }
 
     async fn dial_runtime(
@@ -567,7 +725,14 @@ impl TcpOutbound for VmessHandler {
         let uuid = uuid(&runtime.node)?;
         let stream =
             super::transport::wrap_transport_runtime(&runtime, None, connect_timeout).await?;
-        Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, false)
+        Self::perform_handshake_with_alter_id(
+            uuid.as_bytes(),
+            alter_id(&runtime.node),
+            stream,
+            target,
+            target_domain,
+            false,
+        )
     }
 
     async fn dial_over(
@@ -582,8 +747,9 @@ impl TcpOutbound for VmessHandler {
         let stream = super::transport::wrap_tunnel(&runtime.node, carrier, options).await?;
         // Capture the route context before spawning the relay that reads the header.
         let ambiguous_header_io = ROUTED_CARRIER.try_with(|_| ()).is_ok();
-        Self::perform_handshake(
+        Self::perform_handshake_with_alter_id(
             uuid.as_bytes(),
+            alter_id(&runtime.node),
             stream,
             target,
             target_domain,
@@ -915,12 +1081,41 @@ async fn read_response_header_tail(
     Ok(())
 }
 
-/// `DecodeResponseHeader`: AEAD-sealed length then AEAD-sealed payload,
-/// keyed from the response body key/IV with no AAD.
+/// `DecodeResponseHeader`: AEAD-sealed length+payload for `alterId = 0`, or
+/// AES-128-CFB 4-byte header + optional command data for legacy `alterId >= 1`.
 async fn read_response_header<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     session: &Session,
 ) -> anyhow::Result<bool> {
+    if session.legacy {
+        let mut hdr = [0u8; 4];
+        let received = reader
+            .read(&mut hdr)
+            .await
+            .map_err(|error| header_read_error(error, session.ambiguous_header_io))?;
+        if received == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        read_response_header_tail(reader, &mut hdr[received..], session.ambiguous_header_io)
+            .await?;
+        let mut decrypter = Aes128CfbDecrypter::new(&session.resp_key, &session.resp_iv);
+        decrypter.decrypt_in_place(&mut hdr);
+        if hdr[0] != session.resp_header {
+            return Err(response_header_fault(anyhow::anyhow!(
+                "unexpected legacy VMess response header byte {:#x}, expected {:#x}",
+                hdr[0],
+                session.resp_header
+            )));
+        }
+        let cmd_len = usize::from(hdr[3]);
+        if cmd_len > 0 {
+            let mut cmd_buf = vec![0u8; cmd_len];
+            read_response_header_tail(reader, &mut cmd_buf, session.ambiguous_header_io).await?;
+            decrypter.decrypt_in_place(&mut cmd_buf);
+        }
+        return Ok(true);
+    }
+
     let mut len_ct = [0u8; 2 + GCM_TAG_LEN];
     let received = reader
         .read(&mut len_ct)

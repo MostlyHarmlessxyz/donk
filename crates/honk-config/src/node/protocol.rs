@@ -206,6 +206,7 @@ pub struct TrojanConfig {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VmessConfig {
     pub uuid: Option<String>,
+    pub alter_id: u16,
     pub encryption: Option<String>,
     pub network: Option<String>,
     pub transport: StreamTransportOptions,

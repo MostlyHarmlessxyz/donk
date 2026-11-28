@@ -89,6 +89,8 @@ struct FlatNode {
     #[serde(default)]
     encryption: Option<String>,
     #[serde(default)]
+    alter_id: u16,
+    #[serde(default)]
     vless_mode: RawVlessMode,
     #[serde(default)]
     packet_encoding: Option<VlessUdpEncoding>,
@@ -609,6 +611,7 @@ impl FlatNode {
                 let tls = flat.take_tls();
                 OutboundConfig::Vmess(VmessConfig {
                     uuid: flat.password.take(),
+                    alter_id: flat.alter_id,
                     encryption: flat.encryption.take(),
                     network: flat.network.take(),
                     transport,
@@ -740,6 +743,8 @@ struct WireOptions<'a> {
     password: Option<&'a str>,
     encryption: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    alter_id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     vless_mode: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packet_encoding: Option<VlessUdpEncoding>,
@@ -859,6 +864,7 @@ impl<'a> WireOptions<'a> {
             }
             OutboundConfig::Vmess(config) => {
                 wire.password = config.uuid.as_deref();
+                wire.alter_id = (config.alter_id > 0).then_some(config.alter_id);
                 wire.encryption = config.encryption.as_deref();
                 wire.network = config.network.as_deref();
                 wire.set_transport(&config.transport);

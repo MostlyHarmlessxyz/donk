@@ -1080,4 +1080,125 @@ async fn three_hop_vmess_attributes_a_bad_header_but_not_a_socks_carrier_reset()
     }
 }
 
+#[test]
+fn legacy_aes128_cfb_streaming_round_trip() {
+    let key = [0x11u8; 16];
+    let iv = [0x22u8; 16];
+    let plain = b"legacy-vmess-header-0123456789abcdef-extra-bytes";
+    let ct = aes128_cfb_encrypt(&key, &iv, plain);
+    assert_ne!(&ct[..], &plain[..]);
+
+    // Decrypt in awkward split chunks (4 bytes + remainder, like VMess response header + cmd)
+    let mut dec = Aes128CfbDecrypter::new(&key, &iv);
+    let mut part1 = ct[..4].to_vec();
+    let mut part2 = ct[4..].to_vec();
+    dec.decrypt_in_place(&mut part1);
+    dec.decrypt_in_place(&mut part2);
+    let mut out = part1;
+    out.extend_from_slice(&part2);
+    assert_eq!(&out[..], &plain[..]);
+}
+
+#[tokio::test]
+async fn legacy_vmess_alter_id_round_trip_with_mock_server() {
+    let primary = uuid::Uuid::parse_str(UUID).unwrap();
+    let primary_bytes = *primary.as_bytes();
+    let alter_id_1 = VmessHandler::derive_alter_id(&primary_bytes, 1);
+    assert_ne!(primary_bytes, alter_id_1);
+    let cmd_key = VmessHandler::derive_cmd_key(&primary_bytes);
+
+    let (client_io, mut server_io) = tokio::io::duplex(65536);
+    let target: SocketAddr = "93.184.216.34:80".parse().unwrap();
+    let mut stream = VmessHandler::perform_handshake_with_alter_id(
+        &primary_bytes,
+        1,
+        Box::new(client_io),
+        target,
+        Some("example.com"),
+        false,
+    )
+    .unwrap()
+    .stream;
+
+    let server = tokio::spawn(async move {
+        let mut auth_token = [0u8; 16];
+        server_io.read_exact(&mut auth_token).await.unwrap();
+
+        // Find matching timestamp within ±5s against either primary or alterId=1 UUID
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let matched_ts = ((now.saturating_sub(5))..=(now + 5))
+            .find(|&ts| {
+                let ts_be = ts.to_be_bytes();
+                VmessHandler::hmac_md5(&primary_bytes, &ts_be) == auth_token
+                    || VmessHandler::hmac_md5(&alter_id_1, &ts_be) == auth_token
+            })
+            .expect("legacy auth token must match primary or alterId=1 UUID");
+
+        let iv = VmessHandler::legacy_header_iv(&matched_ts.to_be_bytes());
+        let mut dec = Aes128CfbDecrypter::new(&cmd_key, &iv);
+        let mut head41 = [0u8; 41];
+        server_io.read_exact(&mut head41).await.unwrap();
+        dec.decrypt_in_place(&mut head41);
+        assert_eq!(head41[0], VMESS_VERSION);
+        let req_iv: [u8; 16] = head41[1..17].try_into().unwrap();
+        let req_key: [u8; 16] = head41[17..33].try_into().unwrap();
+        let resp_v = head41[33];
+        let padding_len = (head41[35] >> 4) as usize;
+        assert_eq!(head41[35] & 0x0f, SECURITY_AES128_GCM);
+        assert_eq!(head41[40], addr::ATYP_VMESS.domain);
+
+        let mut dlen = [0u8; 1];
+        server_io.read_exact(&mut dlen).await.unwrap();
+        dec.decrypt_in_place(&mut dlen);
+        let mut rest = vec![0u8; usize::from(dlen[0]) + padding_len + 4];
+        server_io.read_exact(&mut rest).await.unwrap();
+        dec.decrypt_in_place(&mut rest);
+        assert_eq!(&rest[..usize::from(dlen[0])], b"example.com");
+
+        // Verify FNV-1a checksum
+        let mut full_plain = Vec::new();
+        full_plain.extend_from_slice(&head41);
+        full_plain.extend_from_slice(&dlen);
+        full_plain.extend_from_slice(&rest[..rest.len() - 4]);
+        assert_eq!(
+            &rest[rest.len() - 4..],
+            &fnv1a32(&full_plain).to_be_bytes()
+        );
+
+        // Read client body chunk
+        let mut req_body = BodyChunks::new(&req_key, &req_iv).unwrap();
+        let mut len_buf = [0u8; 2];
+        server_io.read_exact(&mut len_buf).await.unwrap();
+        let clen = req_body.decode_len(len_buf) as usize;
+        let mut ct = vec![0u8; clen];
+        server_io.read_exact(&mut ct).await.unwrap();
+        let n = req_body.open_chunk(&mut ct).unwrap();
+        assert_eq!(&ct[..n], b"hello legacy vmess");
+
+        // Legacy response keys use MD5 (not SHA-256!)
+        let resp_key: [u8; 16] = Md5::digest(req_key).into();
+        let resp_iv: [u8; 16] = Md5::digest(req_iv).into();
+        let resp_hdr = aes128_cfb_encrypt(&resp_key, &resp_iv, &[resp_v, 0, 0, 0]);
+        server_io.write_all(&resp_hdr).await.unwrap();
+
+        let mut resp_body = BodyChunks::new(&resp_key, &resp_iv).unwrap();
+        server_io
+            .write_all(&resp_body.seal_chunk(b"legacy reply ok"))
+            .await
+            .unwrap();
+        server_io.write_all(&resp_body.seal_chunk(&[])).await.unwrap();
+        server_io.flush().await.unwrap();
+    });
+
+    stream.write_all(b"hello legacy vmess").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(&reply[..], b"legacy reply ok");
+    server.await.unwrap();
+}
+
 mod websocket;

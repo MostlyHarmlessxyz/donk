@@ -33,21 +33,35 @@ const ALLOW_HEADERS: &str =
 /// Admissions per minute through one `RequestRate`, as capabilities advertise it.
 pub(crate) const REQUESTS_PER_MINUTE: u32 = 30;
 
-pub(crate) struct RequestRate(parking_lot::Mutex<(Instant, u32)>);
+/// Higher admission limit for manual probe requests so bulk per-node probing
+/// from the UI across large subscriptions (200+ nodes) does not trip HTTP 429.
+pub(crate) const PROBE_REQUESTS_PER_MINUTE: u32 = 6657;
+
+pub(crate) struct RequestRate {
+    limit: u32,
+    window: parking_lot::Mutex<(Instant, u32)>,
+}
 
 impl RequestRate {
     pub(crate) fn new() -> Self {
-        Self(parking_lot::Mutex::new((Instant::now(), 0)))
+        Self::with_limit(REQUESTS_PER_MINUTE)
+    }
+
+    pub(crate) fn with_limit(limit: u32) -> Self {
+        Self {
+            limit,
+            window: parking_lot::Mutex::new((Instant::now(), 0)),
+        }
     }
 
     pub(super) fn admit(&self, id: &RequestId) -> Result<(), ApiError> {
         let now = Instant::now();
-        let mut window = self.0.lock();
+        let mut window = self.window.lock();
         let elapsed = now.duration_since(window.0);
         if elapsed >= std::time::Duration::from_secs(60) {
             *window = (now, 0);
         }
-        if window.1 == REQUESTS_PER_MINUTE {
+        if window.1 >= self.limit {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorCode::RateLimited,
