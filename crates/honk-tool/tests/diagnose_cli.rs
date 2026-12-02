@@ -27,25 +27,46 @@ async fn api_check(required_secret: Option<&str>, flag: Option<&str>, env: Optio
     let api = format!("http://{}", listener.local_addr().unwrap());
     let authorization = required_secret.map(|secret| format!("Authorization: Bearer {secret}"));
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut authorized = authorization.is_none();
-        loop {
-            let mut line = String::new();
-            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
+        for path in ["/version", "/proxies"] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            assert!(
+                request.starts_with(if path == "/version" {
+                    "GET /version "
+                } else {
+                    "GET /proxies "
+                }),
+                "{request}"
+            );
+            let mut authorized = authorization.is_none();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if authorization
+                    .as_deref()
+                    .is_some_and(|expected| line.trim_end().eq_ignore_ascii_case(expected))
+                {
+                    authorized = true;
+                }
             }
-            if authorization.as_deref() == Some(line.trim_end()) {
-                authorized = true;
-            }
-        }
-        let (status, body) = if authorized {
-            ("200 OK", r#"{"version":"diagnose-fixture"}"#)
-        } else {
-            ("401 Unauthorized", "unauthorized")
-        };
-        reader
+            let (status, body) = if authorized {
+                (
+                    "200 OK",
+                    if path == "/version" {
+                        r#"{"version":"diagnose-fixture"}"#
+                    } else {
+                        r#"{"proxies":{"g":{"effective_leaf":"block","degraded_reason":"fallback_to_block"},"ok":{}}}"#
+                    },
+                )
+            } else {
+                ("401 Unauthorized", "unauthorized")
+            };
+            reader
             .get_mut()
             .write_all(
                 format!(
@@ -56,6 +77,10 @@ async fn api_check(required_secret: Option<&str>, flag: Option<&str>, env: Optio
             )
             .await
             .unwrap();
+            if !authorized {
+                break;
+            }
+        }
     });
     let (_dir, mut command) = diagnose(&api);
     if let Some(secret) = flag {
@@ -104,6 +129,15 @@ async fn api_authentication_and_secret_precedence() {
 async fn unauthenticated_api_success() {
     let stdout = api_check(None, None, None).await;
     assert!(stdout.contains("[ok] clash API <api>:"), "{stdout}");
+    assert!(
+        stdout
+            .contains(r#"[FAIL] outbound group "g": fallback_to_block (effective leaf: "block")"#),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains(r#"[FAIL] outbound group "ok""#),
+        "{stdout}"
+    );
     assert!(
         stdout.contains(r#"{"version":"diagnose-fixture"}"#),
         "{stdout}"

@@ -491,6 +491,12 @@ fn build_group_proxy_info(
         "now": now,
         "history": history,
     });
+    if let Some(degradation) =
+        group_manager.group_degradation(&group.name, ProbeDomain::Tcp, IpVersion::V4)
+    {
+        info["effective_leaf"] = serde_json::json!(degradation.effective_leaf);
+        info["degraded_reason"] = serde_json::json!(degradation.degraded_reason);
+    }
     if let Some(spec) = group.check_spec() {
         let mut excluded = serde_json::Map::new();
         for name in &node_names {

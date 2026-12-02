@@ -448,6 +448,14 @@ impl ControlPlaneHandle {
                 score_feedback
                     .retain(|key, _| candidates.iter().any(|target| target.key() == *key));
 
+                if only_block_nodes(candidates.iter().map(|target| &target.node)) {
+                    crate::control::group_degradation::warn(
+                        &generation_group_manager,
+                        &outbound_name,
+                        ProbeDomain::Tcp,
+                        health_ipver,
+                    );
+                }
                 if candidates.is_empty() {
                     observation.tcp_dial_mode(
                         dial_mode,

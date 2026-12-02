@@ -28,6 +28,19 @@ const DNS_BUDGET_ROWS: i64 = 2048;
 const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const POINTS: &str = "state cache point-write batch";
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SelectorRecord {
+    pub(crate) member: SelectorMember,
+    pub(crate) node_name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SelectorEncoding {
+    Named(SelectorRecord),
+    Legacy(SelectorMember),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CacheDbError {
     #[error("state cache writer is closed")]
@@ -561,19 +574,44 @@ impl CacheDb {
         group: &str,
         network: SelectionNetwork,
     ) -> Option<Result<SelectorMember, serde_json::Error>> {
+        self.load_selector_record(group, network)
+            .map(|result| result.map(|record| record.member))
+    }
+
+    pub(crate) fn load_selector_record(
+        &self,
+        group: &str,
+        network: SelectionNetwork,
+    ) -> Option<Result<SelectorRecord, serde_json::Error>> {
         self.get(&Key::Selector(group.to_owned(), network_name(network)))
-            .map(|value| serde_json::from_str(&value))
+            .filter(|value| value != "null")
+            .map(|value| {
+                serde_json::from_str(&value).map(|value| match value {
+                    SelectorEncoding::Named(record) => record,
+                    SelectorEncoding::Legacy(member) => SelectorRecord {
+                        member,
+                        node_name: None,
+                    },
+                })
+            })
     }
 
     pub(crate) fn save_network_selector(
         &self,
         group: &str,
         network: SelectionNetwork,
-        member: &SelectorMember,
+        member: Option<&SelectorMember>,
+        node_name: Option<&str>,
     ) {
+        #[derive(serde::Serialize)]
+        struct Record<'a> {
+            member: &'a SelectorMember,
+            node_name: Option<&'a str>,
+        }
         self.set(
             Key::Selector(group.to_owned(), network_name(network)),
-            serde_json::to_string(member).expect("selector identity serializes"),
+            serde_json::to_string(&member.map(|member| Record { member, node_name }))
+                .expect("selector identity serializes"),
         );
     }
 

@@ -436,9 +436,7 @@ impl ControlPlane {
         ));
         let runtimes = self.runtime_registry.read().clone();
         new_gm.bind_transport_quality(&runtimes);
-        // Migrate runtime choices before wiring callbacks: migration must
-        // not fire persistence or connection interruption.
-        new_gm.migrate_selector_choices_from(&self.group_manager.read());
+        let selector_migrations = new_gm.migrate_selector_choices_from(&self.group_manager.read());
         install_interrupt_callback(
             &new_gm,
             &config.groups,
@@ -453,10 +451,7 @@ impl ControlPlane {
             install_selector_warm_callback(&new_gm, &self.selector_warm_notify, &self.alive_set);
         }
         if let Some(ref db) = self.cache_db {
-            let db_cb = db.clone();
-            new_gm.set_persist_callback(Some(Arc::new(move |group, network, member| {
-                db_cb.save_network_selector(group, network, member);
-            })));
+            crate::control::cache::install_selector_cache(&new_gm, db, selector_migrations);
         }
         let targets = health_registrations(&config, &build_outbound_id_map(&config));
         let idle_groups = idle_group_registrations(&config);

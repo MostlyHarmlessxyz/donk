@@ -10330,6 +10330,22 @@ components:
               oneOf:
                 - type: 'null'
                 - $ref: '#/components/schemas/GroupRanking'
+    GroupDegradation:
+      type: object
+      required:
+        - effective_leaf
+        - degraded_reason
+      properties:
+        effective_leaf:
+          type:
+            - string
+            - 'null'
+        degraded_reason:
+          type: string
+          enum:
+            - selected_member_dead
+            - fallback_to_block
+            - no_healthy_candidate
     GroupRuntime:
       type: object
       required:
@@ -10350,6 +10366,8 @@ components:
               oneOf:
                 - type: 'null'
                 - $ref: '#/components/schemas/GroupSelection'
+        x-honk:
+          $ref: '#/components/schemas/GroupDegradation'
         health:
           type: array
           items:
@@ -10476,6 +10494,13 @@ components:
               type:
                 - string
                 - 'null'
+        runtime:
+          type: object
+          required:
+            - x-honk
+          properties:
+            x-honk:
+              $ref: '#/components/schemas/GroupDegradation'
     GroupList:
       type: array
       items:

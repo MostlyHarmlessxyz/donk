@@ -1729,6 +1729,8 @@ dependencies = [
  "honk-ebpf-common",
  "honk-outbound",
  "libc",
+ "reqwest",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing-subscriber",

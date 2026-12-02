@@ -527,3 +527,38 @@ fn group_check_assertions_appear_in_x_honk_revision_and_health_error() {
     assert_eq!(health[0]["state"], json!(HealthState::Unavailable));
     assert_eq!(health[0]["error"], "location_rejected");
 }
+
+#[test]
+fn native_group_summary_and_detail_report_degraded_selector() {
+    let mut config = fixture();
+    let selected = config.nodes[0].id;
+    config.groups.push(Group {
+        name: "degraded".into(),
+        nodes: config.nodes.iter().map(|node| node.id).collect(),
+        policy: GroupPolicy::Selector,
+        final_outbound: Some("block".into()),
+        ..Default::default()
+    });
+    let catalog = Catalog::new(&config);
+    let alive = Arc::new(AliveDialerSet::new());
+    let manager =
+        GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)));
+    let identity = catalog.snapshot();
+    let group = manager.group("degraded").unwrap();
+    assert!(
+        group_value(&manager, group, &identity, &alive, false)
+            .get("runtime")
+            .is_none()
+    );
+    alive.report_unavailable_forced(selected, ProbeDomain::Tcp, IpVersion::V4);
+    for full in [false, true] {
+        let row = group_value(&manager, group, &identity, &alive, full);
+        assert_eq!(
+            row["runtime"]["x-honk"],
+            json!({
+                "effective_leaf": "block",
+                "degraded_reason": "fallback_to_block"
+            })
+        );
+    }
+}

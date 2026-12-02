@@ -159,6 +159,18 @@ fn select_group_leaf_for_target(
     };
     let selections = crate::observe::flows::dns::selection_evaluated(plan.observation.as_deref());
     let family = plan.health_family;
+    if plan
+        .entries
+        .first()
+        .is_none_or(|entry| entry.node.protocol() == NodeProtocol::Block)
+    {
+        crate::control::group_degradation::warn(
+            group_manager,
+            outbound,
+            context.probe_domain,
+            family,
+        );
+    }
     let Some(selected) = plan.entries.into_iter().next() else {
         return Ok(None);
     };

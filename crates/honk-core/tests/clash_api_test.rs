@@ -2886,3 +2886,47 @@ async fn test_clash_group_delay_uses_group_check_spec_method_and_assertions() {
     poison_task.abort();
     clean_task.abort();
 }
+
+#[tokio::test]
+async fn proxies_reports_selector_falling_to_block_without_changing_choice() {
+    let mut config = test_config();
+    let group = config
+        .groups
+        .iter_mut()
+        .find(|group| group.name == "proxy")
+        .unwrap();
+    group.final_outbound = Some("block".into());
+    let selected = group.nodes[0];
+    let selected_name = config
+        .nodes
+        .iter()
+        .find(|node| node.id == selected)
+        .unwrap()
+        .name
+        .clone();
+    let app = spawn_app_with_config(config, "", "").await;
+    let client = reqwest::Client::new();
+    let get = || async {
+        client
+            .get(app.url("/proxies"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    assert!(
+        get().await["proxies"]["proxy"]
+            .get("degraded_reason")
+            .is_none()
+    );
+    app.state
+        .alive_set
+        .report_unavailable_forced(selected, ProbeDomain::Tcp, IpVersion::V4);
+    let proxies = get().await;
+    let group = &proxies["proxies"]["proxy"];
+    assert_eq!(group["now"], selected_name);
+    assert_eq!(group["effective_leaf"], "block");
+    assert_eq!(group["degraded_reason"], "fallback_to_block");
+}
