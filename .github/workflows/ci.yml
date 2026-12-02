@@ -400,8 +400,8 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y cmake libclang-dev
 
-      # routing::tests::test_geosite_* need geo assets (locally found at
-      # /etc/dae/geosite.dat; the runner has none).
+      # Routing unit tests read checkout-root fixtures. CLI tests also
+      # exercise missing Geo files and must not see them in /etc/dae.
       - name: Read geo cache key
         id: geo-pins
         run: |
@@ -428,8 +428,8 @@ jobs:
           fi
           echo "$GEOSITE_SHA256  $geo_dir/geosite.dat" | sha256sum -c -
           echo "$GEOIP_SHA256  $geo_dir/geoip.dat" | sha256sum -c -
-          sudo install -D -m 0644 "$geo_dir/geosite.dat" /etc/dae/geosite.dat
-          sudo install -D -m 0644 "$geo_dir/geoip.dat" /etc/dae/geoip.dat
+          install -m 0644 "$geo_dir/geosite.dat" "$GITHUB_WORKSPACE/geosite.dat"
+          install -m 0644 "$geo_dir/geoip.dat" "$GITHUB_WORKSPACE/geoip.dat"
       - name: Fetch doona for the native-ui feature
         run: |
           set -euo pipefail
@@ -1258,8 +1258,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y cmake libclang-dev
 
-      # routing::tests::test_geosite_* need geo assets (locally found at
-      # /etc/dae/geosite.dat; the runner has none).
+      # Keep the fixtures at the checkout root for the routing unit tests.
       - name: Read geo cache key
         id: geo-pins
         run: |
@@ -1286,8 +1285,8 @@ jobs:
           fi
           echo "$GEOSITE_SHA256  $geo_dir/geosite.dat" | sha256sum -c -
           echo "$GEOIP_SHA256  $geo_dir/geoip.dat" | sha256sum -c -
-          sudo install -D -m 0644 "$geo_dir/geosite.dat" /etc/dae/geosite.dat
-          sudo install -D -m 0644 "$geo_dir/geoip.dat" /etc/dae/geoip.dat
+          install -m 0644 "$geo_dir/geosite.dat" "$GITHUB_WORKSPACE/geosite.dat"
+          install -m 0644 "$geo_dir/geoip.dat" "$GITHUB_WORKSPACE/geoip.dat"
       - run: cargo nextest run --workspace --profile ci
       - name: Upload workspace JUnit
         if: failure()
