@@ -551,7 +551,6 @@ impl NodeRuntime {
     }
 
     /// Configuration of the physical entry, without exposing its live runtime.
-    #[cfg(feature = "owned-tasks")]
     pub fn chain_entry_node(&self) -> Option<&Node> {
         self.chain_hops().first().map(|entry| entry.node.as_ref())
     }

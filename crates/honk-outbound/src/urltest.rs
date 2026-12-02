@@ -39,11 +39,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod exchange;
+mod peer_limit;
 #[cfg(test)]
 use exchange::{exchange_http1, exchange_http2};
 use exchange::{
     exchange_http1_with_assertion, exchange_http2_with_assertion, exchange_routed_http1,
 };
+pub use peer_limit::{ProbePeer, ProbePeerLimiter};
 
 /// Optional response assertions validated on the measured HTTP probe round.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,7 +275,7 @@ pub fn set_urltest_resolver(hook: UrltestResolver) {
     *URLTEST_RESOLVER.write() = Some(hook);
 }
 
-pub const URLTEST_MAX_CONCURRENT: usize = 32;
+pub const URLTEST_MAX_CONCURRENT: usize = 16;
 
 pub async fn urltest_node(
     runtime: &Arc<crate::runtime::NodeRuntime>,
@@ -956,7 +958,6 @@ async fn urltest_group_with_request(
     cancel: ProbeCancellation,
 ) -> Vec<(String, anyhow::Result<Duration>)> {
     let timeout = urltest_timeout(timeout);
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(URLTEST_MAX_CONCURRENT));
     let request = Arc::new(request);
     let assertion = assertion.map(Arc::new);
     let mut join_set = tokio::task::JoinSet::new();
@@ -969,11 +970,16 @@ async fn urltest_group_with_request(
         let alive_set = alive_set.clone();
         let request = Arc::clone(&request);
         let assertion = assertion.clone();
-        let permit = semaphore.clone();
         let group_manager = group_manager.clone();
         let cancel = cancel.clone();
         join_set.spawn(async move {
-            let Some(_permit) = cancel.run(permit.acquire_owned()).await else {
+            let runtime = generation.get(&node.id);
+            let ingress = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.chain_entry_node())
+                .unwrap_or(&node);
+            let peer = ProbePeer::new(ingress, None);
+            let Some(_permit) = cancel.run(ProbePeerLimiter::shared().acquire(&peer)).await else {
                 return (
                     node.name.clone(),
                     Err(crate::proxy::PacketRejection::Cancelled.into()),

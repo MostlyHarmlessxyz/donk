@@ -16,27 +16,28 @@ pub(super) async fn execute(
         }
     }
     let context = &plan.context;
-    let mut pending = plan.attempts.iter();
-    let mut running = futures::stream::FuturesUnordered::new();
-    loop {
-        while running.len() < honk_outbound::urltest::URLTEST_MAX_CONCURRENT
-            && let Some(attempt) = pending.next()
-        {
+    let mut running: futures::stream::FuturesUnordered<_> = plan
+        .attempts
+        .iter()
+        .map(|attempt| {
             let stop = stop.clone();
-            running.push(async move {
-                if *stop.borrow() {
-                    return (attempt, Err("cancelled"));
-                }
-                if Instant::now() >= deadline {
-                    return (attempt, Err("deadline"));
-                }
-                let outcome = attempt_wire(context, attempt, deadline, stop).await;
-                (attempt, Ok(outcome))
-            });
-        }
-        let Some((attempt, outcome)) = running.next().await else {
-            break;
-        };
+            async move {
+                let permit = bounded(
+                    deadline,
+                    stop.clone(),
+                    honk_outbound::urltest::ProbePeerLimiter::shared().acquire(&attempt.peer),
+                )
+                .await;
+                let outcome = match permit {
+                    Ok(_permit) => Ok(attempt_wire(context, attempt, deadline, stop).await),
+                    Err(_) if *stop.borrow() => Err("cancelled"),
+                    Err(_) => Err("deadline"),
+                };
+                (attempt, outcome)
+            }
+        })
+        .collect();
+    while let Some((attempt, outcome)) = running.next().await {
         let candidate = &attempt.candidate;
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -213,7 +214,7 @@ impl AttemptOutcome {
 }
 /// Cap each individual probe attempt so slow or dead nodes cannot monopolize
 /// concurrency slots until the whole job deadline expires.
-const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn attempt_wire(
     plan: &Context,
@@ -221,12 +222,21 @@ async fn attempt_wire(
     deadline: Instant,
     cancel: watch::Receiver<bool>,
 ) -> AttemptOutcome {
-    let attempt_deadline = (Instant::now() + ATTEMPT_TIMEOUT).min(deadline);
     let addr = attempt.addr;
     let candidate = &attempt.candidate;
     if plan.spec.kind == Kind::TcpConnect {
+        let _permit = match bounded(
+            deadline,
+            cancel.clone(),
+            plan.registry.acquire_dial_permit(),
+        )
+        .await
+        {
+            Ok(permit) => permit,
+            Err(error) => return AttemptOutcome::completed(Err(error.into()), deadline, &cancel),
+        };
+        let attempt_deadline = (Instant::now() + ATTEMPT_TIMEOUT).min(deadline);
         let result = bounded(attempt_deadline, cancel.clone(), async {
-            let _permit = plan.registry.acquire_dial_permit().await;
             let start = std::time::Instant::now();
             let socket = honk_outbound::util::connect_marked_addr(
                 addr,
@@ -246,6 +256,7 @@ async fn attempt_wire(
         .and_then(|result| result);
         return AttemptOutcome::completed(result, deadline, &cancel);
     }
+    let attempt_deadline = (Instant::now() + ATTEMPT_TIMEOUT).min(deadline);
     let Some(entry) = plan.proxy_registry.find(candidate.node.protocol()) else {
         return AttemptOutcome::refused();
     };

@@ -21,6 +21,7 @@ pub(super) struct Attempt {
     pub(super) candidate: Candidate,
     pub(super) addr: SocketAddr,
     pub(super) servers: PinnedServers,
+    pub(super) peer: honk_outbound::urltest::ProbePeer,
 }
 pub(super) struct AddressUnavailable {
     pub(super) rows: Vec<usize>,
@@ -497,31 +498,40 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
         let needs_server = addr.is_some()
             && context.spec.kind != Kind::TcpConnect
             && candidate.node.protocol() != honk_config::types::NodeProtocol::Direct;
-        let servers = if needs_server {
-            let chain = if is_chain(&candidate.node) {
-                Some(
-                    context
-                        .registry
-                        .get(&candidate.node.id)
-                        .ok_or_else(missing_entry)?,
-                )
-            } else {
-                None
-            };
-            let entry = match &chain {
-                Some(chain) => chain.chain_entry_node().ok_or_else(missing_entry)?,
-                None => &candidate.node,
-            };
+        let chain = if needs_server && is_chain(&candidate.node) {
+            Some(
+                context
+                    .registry
+                    .get(&candidate.node.id)
+                    .ok_or_else(missing_entry)?,
+            )
+        } else {
+            None
+        };
+        let entry = match &chain {
+            Some(chain) => chain.chain_entry_node().ok_or_else(missing_entry)?,
+            None => &candidate.node,
+        };
+        let server = if needs_server {
             resolve_servers(&context.registry, &context.dns, &mut resolved, entry).await?
         } else {
-            Some(PinnedServers::default())
+            Some((PinnedServers::default(), None))
         };
-        match (addr, servers) {
-            (Some(addr), Some(servers)) => attempts.push(Attempt {
-                candidate,
-                addr,
-                servers,
-            }),
+        match (addr, server) {
+            (Some(addr), Some((servers, ingress_ip))) => {
+                let ingress_ip = if context.spec.kind == Kind::TcpConnect {
+                    Some(addr.ip())
+                } else {
+                    ingress_ip
+                };
+                let peer = honk_outbound::urltest::ProbePeer::new(entry, ingress_ip);
+                attempts.push(Attempt {
+                    candidate,
+                    addr,
+                    servers,
+                    peer,
+                });
+            }
             _ => skipped.push(AddressUnavailable {
                 rows: candidate.rows,
                 observed_at: SystemTime::now(),
@@ -548,7 +558,7 @@ async fn resolve_servers(
     dns: &PinnedNameResolver,
     resolved: &mut ResolvedHosts,
     entry: &Node,
-) -> Result<Option<PinnedServers>, ApiError> {
+) -> Result<Option<(PinnedServers, Option<IpAddr>)>, ApiError> {
     let upload = entry.host();
     let upload_ip = resolve_server(registry, dns, resolved, entry.id, upload).await?;
     let download = entry.xhttp_download().map(|peer| peer.address.as_str());
@@ -570,7 +580,7 @@ async fn resolve_servers(
         }
         None => None,
     };
-    Ok(upload_ip.map(|ip| PinnedServers::new((upload, ip), download_pin)))
+    Ok(upload_ip.map(|ip| (PinnedServers::new((upload, ip), download_pin), Some(ip))))
 }
 
 async fn resolve_destination<'a>(

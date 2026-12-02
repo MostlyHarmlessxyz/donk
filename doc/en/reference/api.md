@@ -916,14 +916,16 @@ For native HTTP, `cold` times the dial, target TLS when used, and one validated 
 | --- | --- |
 | Member associations per job | 64 |
 | Projected rows per job | 256 |
-| Concurrent measurements per job | 10 |
+| Concurrent measurements across on-demand probes | 16 |
 | Active jobs | 4 |
 | Queued jobs | 16 |
 | Jobs per target | 1 |
-| Preparation, queueing and measurement | One 30-second deadline |
-| Requests per minute, per resource | 30 for the sole principal and globally |
+| Preparation, queueing and measurement | One 12-minute deadline |
+| Requests per minute, per resource | 6,657 for the sole principal and globally |
 
-Final transport-owner cleanup remains joined after the deadline, so total operation time can exceed 30 seconds. Rate rejection returns `429 rate_limited`, and capacity rejection returns 503. Both include `Retry-After`.
+A physical proxy ingress admits up to four concurrent measurements. AnyTLS admits up to two of those and spaces their starts by at least 400 ms. The five-second Native attempt timeout starts after admission. Latency follows the measurement defined by its probe kind.
+
+Final transport-owner cleanup remains joined after the deadline, so total operation time can exceed 12 minutes. Rate rejection returns `429 rate_limited`, and capacity rejection returns 503. Both include `Retry-After`.
 
 Admission returns 202 with a `queued` operation at once, even while four jobs are active. A job that ends before measurement fails with `probe_cancelled`, `probe_deadline`, `unsupported_value` or `engine_unavailable`. `unsupported_value` means local resolution is refused, or the node cannot carry UDP to the probe port. Repeating an optional `Idempotency-Key` replays the retained probe admission.
 
