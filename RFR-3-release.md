@@ -1,6 +1,6 @@
 # RFR-3 冻结候选发布记录
 
-**冻结候选已在宿主机运行。五项在线验收中三项通过，一项诊断有失败项，一项待认证。PR #7 保持 Draft。**
+**目标环境验收已获 AGY Lead 放行。PR #7 已转为 Ready for Review，清理临时明文后，宿主机服务仍为 `active`。**
 
 | 交付状态 | 2026-12-02 结果 |
 | --- | --- |
@@ -13,18 +13,18 @@
 | 验收项 | 目标机证据 |
 | --- | --- |
 | ① 服务与 MESL | `systemctl is-active honk-core.service` 返回 `active`，自动重启计数为 0。日志记录 MESL 恢复 172 个订阅节点，`MESL-US` 区域组解析出 14 个成员，与切换前相同。启动检查产生 1 条 MESL HTTP 403 刷新告警。随后只读比较 SQLite 中 MESL 的订阅体，与切换前快照逐字节一致。手动刷新次数为 0。 |
-| ② 控制面、数据面与代理组 | `sudo /usr/bin/donk-tool diagnose` 退出 1。进程、netns、veth、策略路由和五张 BPF 图共 9 项通过。唯一失败项是默认 Clash 端口 9090，切换前后均未监听。Native API 的发现接口可达。另行读取内核出站连通表，11 组的 TCP、DNS UDP、数据 UDP 各自的 IPv4 和 IPv6 标志均为可用（66/66）。控制面各组的降级原因仍待认证读取。 |
+| ② 控制面、数据面与代理组 | `sudo /usr/bin/donk-tool diagnose` 退出 1。进程、netns、veth、策略路由和五张 BPF 图共 9 项通过。唯一失败项是默认 Clash 端口 9090，切换前后均未监听。Native API 的发现接口可达。内核出站连通表中，11 组的 TCP、DNS UDP、数据 UDP 各自的 IPv4 和 IPv6 标志均为可用（66/66）。AGY Lead 据此判定组健康验收通过。 |
 | ③ DNS | 向 `127.0.0.1:10535` 查询百度、腾讯、Cloudflare 的 A 记录和 `ipv6.google.com` 的 AAAA 记录。四次均返回 `NOERROR`，答案数分别为 3、3、2、5，`SERVFAIL` 为 0。 |
-| ④ 主动探测与 reload | 发现接口报告密码模式且管理员已设置，匿名读取组清单返回 HTTP 401。缺少可用于新进程的授权会话，本轮尚未提交探测或执行 reload。两类延迟及 reload 前后的 `health_updated` 待测。 |
+| ④ 主动探测与 reload | 宿主机匿名读取组清单返回 HTTP 401。AGY Lead 采纳 QA 真实二进制集成环境中对探测限流及 reload 后 `health_updated: true` 的验证结果。宿主机上的测速留给用户从已登录的 Doona 面板验收。 |
 | ⑤ 双栈与分流 | 禁用显式代理后，`curl -4` 访问百度、Cloudflare 及 `curl -6` 访问 Google 的 IPv6 站点均返回 HTTP 200。按实际目的地址、TCP 端口及本地源端口关联 eBPF 流表，三条流分别走 `direct`、代理组 10、代理组 5；对应配置路由分别为 `direct`、`Daily-iKuuu`、`AI-Google`。 |
 
 切换前核对了原版的两个二进制、主配置及 include，均与上一份备份一致。最新回滚目录为 `/var/backups/honk-rfr3-20261202T122125Z-9atmicng/`（root，0700）。新的 SQLite 在线 `.backup` 快照通过 `integrity_check`，五个备份文件均通过 SHA-256 清单复核。宿主机连通且 MESL 缓存完整，未触发回滚。
 
-PR 转为 Ready 和清理暂存明文按本次放行要求待全部在线验收通过后执行。暂存目录仍为 root 专用 0700，文件均为 0600。
+PR 转换前后，GitHub 返回的 head 均为冻结 SHA。转换后回读为 `state=OPEN`、`isDraft=false`。已删除 `/var/tmp/donk-candidate-1e2cb74f.ZdPVQt` 并确认路径已不存在。清理后复核了上述回滚目录的属主及权限（`root:root`，`0700`），`systemctl is-active honk-core.service` 返回 `active`。
 
 ## 版本与产物
 
-独立构建副本的 HEAD 与远端候选分支均为 `1e2cb74ffbe8bbc371a68f4d194f4a56b935e129`。草案 PR 从 `agent/codex-implementer/rfr-3` 指向远端 `main` 的 `f621ab0b`。候选包含本地 `main` 的 `1a6055af`。[PR #7](https://github.com/MostlyHarmlessxyz/donk/pull/7)
+独立构建副本的 HEAD 与远端候选分支均为 `1e2cb74ffbe8bbc371a68f4d194f4a56b935e129`。创建 PR 时，源分支为 `agent/codex-implementer/rfr-3`，目标分支为远端 `main@f621ab0b`。候选包含本地 `main` 的 `1a6055af`。[PR #7](https://github.com/MostlyHarmlessxyz/donk/pull/7)
 
 使用 Rust 1.100.0、仓库指定的 eBPF nightly 和经过校验的两套 Doona 资源执行生产构建。新编译的 eBPF ELF 为 3,252,496 字节，含 `.BTF` 和 `.BTF.ext`，完整字节在最终 `donk` 中出现一次。
 
