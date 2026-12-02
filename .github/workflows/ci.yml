@@ -365,7 +365,8 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.code == 'true' || needs.changes.outputs.full == 'true') }}
     name: cargo nextest (workspace)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Cold workspace builds must leave time for both independent syslog builds.
+    timeout-minutes: 40
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
