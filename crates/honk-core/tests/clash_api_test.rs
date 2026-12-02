@@ -2930,3 +2930,55 @@ async fn proxies_reports_selector_falling_to_block_without_changing_choice() {
     assert_eq!(group["effective_leaf"], "block");
     assert_eq!(group["degraded_reason"], "fallback_to_block");
 }
+
+#[tokio::test]
+async fn proxies_reports_selector_whose_nested_pool_falls_to_block() {
+    let mut config = test_config();
+    config.groups[0].policy = GroupPolicy::Score;
+    config.groups[0].final_outbound = Some("block".into());
+    config.groups.push(Group {
+        name: "service".into(),
+        policy: GroupPolicy::Selector,
+        groups: vec!["proxy".into()],
+        ..Default::default()
+    });
+    config.ensure_builtin_nodes();
+    config.groups.push(Group {
+        name: "intentional-block".into(),
+        policy: GroupPolicy::Selector,
+        nodes: vec![honk_config::config::BLOCK_NODE_ID],
+        ..Default::default()
+    });
+    let pool = config.groups[0].nodes.clone();
+    let app = spawn_app_with_config(config, "", "").await;
+    let client = reqwest::Client::new();
+    let proxies = || async {
+        client
+            .get(app.url("/proxies"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    assert!(
+        proxies().await["proxies"]["service"]
+            .get("degraded_reason")
+            .is_none()
+    );
+
+    for node in pool {
+        app.state
+            .alive_set
+            .report_unavailable_forced(node, ProbeDomain::Tcp, IpVersion::V4);
+    }
+    let response = proxies().await;
+    let group = &response["proxies"]["service"];
+    assert_eq!(group["now"], "proxy");
+    assert_eq!(group["effective_leaf"], "block");
+    assert_eq!(group["degraded_reason"], "fallback_to_block");
+    let intentional = &response["proxies"]["intentional-block"];
+    assert_eq!(intentional["now"], "block");
+    assert!(intentional.get("degraded_reason").is_none());
+}

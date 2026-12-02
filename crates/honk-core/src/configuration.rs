@@ -1,5 +1,7 @@
 //! Shared configuration activation; native HTTP only projects its typed completion.
 
+use std::path::PathBuf;
+
 #[cfg(feature = "native-api")]
 mod accepted;
 #[cfg(feature = "native-api")]
@@ -11,6 +13,33 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::control::{ControlCommand, ReloadOutcome, ReloadReply};
 use crate::subscription::SubscriptionSupervisorHandle;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DependencyReader {
+    Hosts(usize, String),
+    Ech(usize, String),
+    #[cfg(feature = "native-api")]
+    Subscription(usize),
+    Geo(&'static str),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DependencySnapshot {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) bytes: usize,
+    /// Runtime assets remain fingerprinted but do not consume the operator source budget.
+    pub(crate) asset: bool,
+    pub(crate) readers: Vec<DependencyReader>,
+}
+
+impl std::fmt::Debug for DependencySnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependencySnapshot")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
 
 pub(crate) struct ActivationRequest {
     pub(crate) candidate: Config,

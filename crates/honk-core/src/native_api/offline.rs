@@ -1,5 +1,6 @@
 //! Offline admission consumes captured bytes; it never starts runtime owners.
 
+#[path = "offline/admission.rs"]
 mod admission;
 
 use std::fs::{self, File};
@@ -21,12 +22,14 @@ use crate::dns::forwarder::HostsSourceSet;
 use crate::dns::policy::PolicyId;
 use crate::dns::routing::DnsRouter;
 use crate::routing::{GeoRequirements, GeoSourceSet, Router};
+#[cfg(feature = "native-api")]
 use crate::subscription::{StoredBodies, parse_subscription_body_with_diagnostics};
 
 /// Upper bound for one standard asset read during offline validation. A
 /// `geoip.dat` is tens of megabytes; this only guards against a runaway file.
 pub(crate) const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
 
+#[cfg_attr(not(feature = "native-api"), allow(dead_code))]
 pub(crate) struct ValidatedConfig {
     pub(crate) config: Config,
     pub(crate) sources: Vec<SourceSnapshot>,
@@ -48,6 +51,7 @@ pub(crate) struct CapturedConfig {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "native-api")]
 pub(crate) fn capture_for_coordinator(
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
@@ -66,13 +70,14 @@ pub(crate) fn capture_for_coordinator(
         limits,
         diagnostics,
         geo,
-        deferred,
+        Some(deferred),
         &[],
     );
     finish_attempt(result, diagnostics)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "native-api")]
 pub(crate) fn validate_for_coordinator(
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
@@ -92,14 +97,41 @@ pub(crate) fn validate_for_coordinator(
         limits,
         diagnostics,
         geo,
-        deferred,
+        Some(deferred),
         submitted,
     )
     .and_then(CapturedConfig::validate);
     finish_attempt(result, diagnostics)
 }
 
-#[cfg(test)]
+pub(crate) fn validate_file(
+    path: &Path,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<(), DetailedConfigError> {
+    let limits = SourceLimits::DEFAULT;
+    let loaded =
+        Config::from_dae_file_with_sources(path, &Default::default(), limits, diagnostics)?;
+    let requested = loaded.config.clone();
+    let entry_dir = loaded.sources[0].path.parent().map(Path::to_path_buf);
+    let result = capture_inner(
+        loaded,
+        entry_dir.as_deref(),
+        &requested,
+        Path::new(&requested.global.data_dir),
+        limits,
+        diagnostics,
+        None,
+        // Only the coordinator can validate against the runtime subscription snapshot.
+        #[cfg(feature = "native-api")]
+        None,
+        &[],
+    )
+    .and_then(CapturedConfig::validate)
+    .map(|_| ());
+    finish_attempt(result, diagnostics)
+}
+
+#[cfg(all(feature = "native-api", test))]
 pub(crate) fn validate_with_data_dir(
     loaded: LoadedConfig,
     active: &Config,
@@ -120,7 +152,7 @@ pub(crate) fn validate_with_data_dir(
         limits,
         diagnostics,
         None,
-        &[],
+        Some(&[]),
         &[],
     )
     .and_then(CapturedConfig::validate);
@@ -136,7 +168,9 @@ fn capture_inner(
     limits: SourceLimits,
     diagnostics: &mut Vec<DetailedDiagnostic>,
     geo_override: Option<&GeoSourceSet>,
-    deferred: &[honk_config::subscription::Subscription],
+    #[cfg(feature = "native-api")] cached_subscriptions: Option<
+        &[honk_config::subscription::Subscription],
+    >,
     submitted: &[(PathBuf, Arc<str>)],
 ) -> Result<CapturedConfig, DetailedConfigError> {
     let LoadedConfig {
@@ -179,105 +213,37 @@ fn capture_inner(
     })?;
     config.ensure_builtin_nodes();
 
-    if config.subscriptions.iter().any(|sub| sub.enabled) {
-        // No state db yet means no subscription has ever been fetched on this host.
-        let store = StoredBodies::open(&capture.data_dir)
-            .map_err(|cause| dependency_error(source, "subscription", cause))?;
-        let mut matched_previous = std::collections::HashSet::new();
+    #[cfg(feature = "native-api")]
+    let use_runtime_cache = if let Some(deferred) = cached_subscriptions {
+        capture_cached_subscriptions(
+            &mut config,
+            &sources,
+            &mut capture,
+            active,
+            deferred,
+            diagnostics,
+        )?;
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "native-api"))]
+    let use_runtime_cache = false;
+    if !use_runtime_cache {
         for (index, subscription) in config
             .subscriptions
-            .iter_mut()
+            .iter()
             .enumerate()
             .filter(|(_, sub)| sub.enabled)
         {
-            let declared = declaring_source(&sources, subscription).unwrap_or(source);
-            let rebased_from_active = active
-                .subscriptions
-                .iter()
-                .find(|previous| {
-                    crate::subscription::same_subscription_fetch_identity(previous, subscription)
-                        && !matched_previous.contains(&previous.id)
-                })
-                .is_some_and(|previous| {
-                    matched_previous.insert(previous.id);
-                    active
-                        .nodes
-                        .iter()
-                        .any(|node| node.subscription_id == Some(previous.id))
-                });
-            if deferred.iter().any(|owner| {
-                crate::subscription::same_subscription_source_spec(owner, subscription)
-            }) {
-                continue;
-            }
-            let cached = match store.as_ref().map(|store| store.find(subscription)) {
-                Some(Ok(cached)) => cached,
-                Some(Err(cause)) => return Err(dependency_error(declared, "subscription", cause)),
-                None => None,
-            };
-            // The runtime starts a never-fetched subscription with no nodes and
-            // fills it in after the first fetch; offline admission mirrors that
-            // instead of refusing the configuration that would add it.
-            let Some(body) = cached else {
-                diagnostics.push(DetailedDiagnostic::warning(
-                    "subscription-not-fetched",
-                    declared.clone(),
-                    SettingPath::new("subscription").index(index + 1),
-                    SafeValue::Redacted,
-                    "subscription has not been fetched yet; its nodes join after the first fetch",
-                ));
-                continue;
-            };
-            let (label, length) = (body.label.clone(), body.length);
-            let contents = capture
-                .stored(label, length, DependencyReader::Subscription(index), || {
-                    body.read()
-                })
-                .map_err(|cause| dependency_error(declared, "subscription", cause))?;
-            let contents = std::str::from_utf8(&contents).map_err(|_| {
-                error(
-                    declared,
-                    "subscription",
-                    "invalid-offline-dependency",
-                    "cached subscription is not valid UTF-8",
-                )
-            })?;
-            let mut notices = Vec::new();
-            let mut cached_subscription = subscription.clone();
-            if rebased_from_active {
-                cached_subscription.import_dns = false;
-            }
-            let nodes = parse_subscription_body_with_diagnostics(
-                &cached_subscription,
-                contents,
-                &mut notices,
+            warn_unfetched(
+                declaring_source(&sources, subscription).unwrap_or(source),
+                index,
+                "subscription contents are unavailable to standalone validation",
+                diagnostics,
             );
-            // Decoded-provider coordinates are not coordinates in the referring dae document.
-            for mut notice in notices.into_iter().filter(|notice| !notice.terminal) {
-                crate::config_diagnostics::declare_diagnostics(
-                    declared,
-                    std::slice::from_mut(&mut notice),
-                );
-                notice.setting = SettingPath::new("subscription").index(index + 1);
-                notice.entry_index = None;
-                notice.related_indices.clear();
-                diagnostics.push(notice);
-            }
-            let body = nodes.map_err(|_| {
-                error(
-                    declared,
-                    "subscription",
-                    "invalid-offline-dependency",
-                    "cached subscription contains no usable configuration",
-                )
-            })?;
-            body.publish_dns(subscription);
-            config.nodes.extend(body.nodes);
         }
     }
-    // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
-    let retained = crate::control::reload::rebase_subscription_nodes(active, &mut config);
-    prune_cached_subscription_conflicts(&mut config, &retained);
     crate::subscription::compile_imported_dns_for_sources(&mut config, |subscription| {
         declaring_source(&sources, subscription)
             .unwrap_or(source)
@@ -352,6 +318,133 @@ fn capture_inner(
     })
 }
 
+fn warn_unfetched(
+    source: &SourceRef,
+    index: usize,
+    message: &'static str,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) {
+    diagnostics.push(DetailedDiagnostic::warning(
+        "subscription-not-fetched",
+        source.clone(),
+        SettingPath::new("subscription").index(index + 1),
+        SafeValue::Redacted,
+        message,
+    ));
+}
+
+#[cfg(feature = "native-api")]
+fn capture_cached_subscriptions(
+    config: &mut Config,
+    sources: &[SourceSnapshot],
+    capture: &mut Capture,
+    active: &Config,
+    deferred: &[honk_config::subscription::Subscription],
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<(), DetailedConfigError> {
+    let source = &sources[0].source;
+    if config.subscriptions.iter().any(|sub| sub.enabled) {
+        // No state db yet means no subscription has ever been fetched on this host.
+        let store = StoredBodies::open(&capture.data_dir)
+            .map_err(|cause| dependency_error(source, "subscription", cause))?;
+        let mut matched_previous = std::collections::HashSet::new();
+        for (index, subscription) in config
+            .subscriptions
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, sub)| sub.enabled)
+        {
+            let declared = declaring_source(sources, subscription).unwrap_or(source);
+            let rebased_from_active = active
+                .subscriptions
+                .iter()
+                .find(|previous| {
+                    crate::subscription::same_subscription_fetch_identity(previous, subscription)
+                        && !matched_previous.contains(&previous.id)
+                })
+                .is_some_and(|previous| {
+                    matched_previous.insert(previous.id);
+                    active
+                        .nodes
+                        .iter()
+                        .any(|node| node.subscription_id == Some(previous.id))
+                });
+            if deferred.iter().any(|owner| {
+                crate::subscription::same_subscription_source_spec(owner, subscription)
+            }) {
+                continue;
+            }
+            let cached = match store.as_ref().map(|store| store.find(subscription)) {
+                Some(Ok(cached)) => cached,
+                Some(Err(cause)) => return Err(dependency_error(declared, "subscription", cause)),
+                None => None,
+            };
+            // The runtime starts a never-fetched subscription with no nodes and
+            // fills it in after the first fetch; offline admission mirrors that
+            // instead of refusing the configuration that would add it.
+            let Some(body) = cached else {
+                warn_unfetched(
+                    declared,
+                    index,
+                    "subscription has not been fetched yet; its nodes join after the first fetch",
+                    diagnostics,
+                );
+                continue;
+            };
+            let (label, length) = (body.label.clone(), body.length);
+            let contents = capture
+                .stored(label, length, DependencyReader::Subscription(index), || {
+                    body.read()
+                })
+                .map_err(|cause| dependency_error(declared, "subscription", cause))?;
+            let contents = std::str::from_utf8(&contents).map_err(|_| {
+                error(
+                    declared,
+                    "subscription",
+                    "invalid-offline-dependency",
+                    "cached subscription is not valid UTF-8",
+                )
+            })?;
+            let mut notices = Vec::new();
+            let mut cached_subscription = subscription.clone();
+            if rebased_from_active {
+                cached_subscription.import_dns = false;
+            }
+            let nodes = parse_subscription_body_with_diagnostics(
+                &cached_subscription,
+                contents,
+                &mut notices,
+            );
+            // Decoded-provider coordinates are not coordinates in the referring dae document.
+            for mut notice in notices.into_iter().filter(|notice| !notice.terminal) {
+                crate::config_diagnostics::declare_diagnostics(
+                    declared,
+                    std::slice::from_mut(&mut notice),
+                );
+                notice.setting = SettingPath::new("subscription").index(index + 1);
+                notice.entry_index = None;
+                notice.related_indices.clear();
+                diagnostics.push(notice);
+            }
+            let body = nodes.map_err(|_| {
+                error(
+                    declared,
+                    "subscription",
+                    "invalid-offline-dependency",
+                    "cached subscription contains no usable configuration",
+                )
+            })?;
+            body.publish_dns(subscription);
+            config.nodes.extend(body.nodes);
+        }
+    }
+    // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
+    let retained = crate::control::reload::rebase_subscription_nodes(active, config);
+    prune_cached_subscription_conflicts(config, &retained);
+    Ok(())
+}
+
+#[cfg(feature = "native-api")]
 fn prune_cached_subscription_conflicts(
     config: &mut Config,
     retained: &std::collections::HashSet<uuid::Uuid>,
@@ -667,6 +760,7 @@ impl Capture {
 
     /// A trusted source body of `length` bytes in the state db, named by
     /// `label`; it takes the same budget as a file, checked before `read`.
+    #[cfg(feature = "native-api")]
     pub(crate) fn stored(
         &mut self,
         label: PathBuf,
@@ -737,8 +831,10 @@ impl Capture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "native-api", test))]
+#[path = "offline/ech_tests.rs"]
 mod ech_tests;
 
-#[cfg(test)]
+#[cfg(all(feature = "native-api", test))]
+#[path = "offline/tests.rs"]
 mod tests;

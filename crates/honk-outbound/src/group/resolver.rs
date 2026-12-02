@@ -760,13 +760,13 @@ impl GroupManager {
         let network = SelectionNetwork::from_probe_domain(domain);
         let selected = self.selector_member(group, network);
         let selected_member = selected.map(|member| member.tag());
-        let (_, selected_leaf) = self.selection_path_for_network(group_name, network);
-        if selected.is_some()
-            && selected_leaf.is_some_and(|node| node.protocol() == NodeProtocol::Block)
+        if group.policy == GroupPolicy::Selector
+            && matches!(selected, Some(GroupMember::Node(node)) if node.protocol() == NodeProtocol::Block)
         {
             return None;
         }
 
+        let (_, selected_leaf) = self.selection_path_for_network(group_name, network);
         let plan = self.peek_selection_plan_for_domain(group_name, domain, family);
         let (effective_leaf, degraded_reason) = match plan.nodes.as_slice() {
             [] if selected.is_some()

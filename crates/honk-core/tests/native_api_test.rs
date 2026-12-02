@@ -455,6 +455,79 @@ async fn disabled_actions_unknown_resources_and_methods_are_distinct_json_errors
 }
 
 #[tokio::test]
+async fn native_groups_report_selector_whose_nested_pool_falls_to_block() {
+    use honk_config::group::{Group, GroupPolicy};
+    use honk_config::node::{Node, OutboundConfig};
+    use honk_outbound::alive::{IpVersion, ProbeDomain};
+
+    let mut node = Node {
+        name: "pool-node".into(),
+        address: "127.0.0.1".into(),
+        port: 1,
+        outbound: OutboundConfig::Socks5(Default::default()),
+        ..Default::default()
+    };
+    node.id = node.derive_id();
+    let selected = node.id;
+    let app = TestApp::new(|config| {
+        config.nodes.push(node);
+        config.groups.extend([
+            Group {
+                name: "pool".into(),
+                policy: GroupPolicy::Score,
+                nodes: vec![selected],
+                final_outbound: Some("block".into()),
+                ..Default::default()
+            },
+            Group {
+                name: "service".into(),
+                policy: GroupPolicy::Selector,
+                groups: vec!["pool".into()],
+                ..Default::default()
+            },
+        ]);
+    })
+    .await;
+    let get_service = || async {
+        let groups = response_json(app.get("/api/v1/groups").send().await.unwrap()).await;
+        groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["name"] == "service")
+            .unwrap()
+            .clone()
+    };
+    let healthy = get_service().await;
+    assert!(
+        healthy["runtime"]["x-honk"]
+            .get("degraded_reason")
+            .is_none()
+    );
+    let id = healthy["id"].as_str().unwrap();
+
+    app.control
+        .alive_set()
+        .report_unavailable_forced(selected, ProbeDomain::Tcp, IpVersion::V4);
+    let summary = get_service().await;
+    let detail = response_json(
+        app.get(&format!("/api/v1/groups/{id}"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    for row in [summary, detail] {
+        assert_eq!(row["runtime"]["x-honk"]["effective_leaf"], "block");
+        assert_eq!(
+            row["runtime"]["x-honk"]["degraded_reason"],
+            "fallback_to_block"
+        );
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn encoded_resource_segments_are_not_decoded_into_other_ids() {
     let app = TestApp::new(|config| {
         config.groups.push(honk_config::node::Group {
