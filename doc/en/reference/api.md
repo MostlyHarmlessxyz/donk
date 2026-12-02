@@ -428,6 +428,8 @@ The group list returns summary rows. A group's detail view carries `config_revis
 
 Group IDs are not positional configuration UUIDs or name hashes.
 
+When the TCP/IPv4 selection is degraded, both views include `runtime.x-honk` with `effective_leaf` and `degraded_reason`. The effective leaf is `block` for `fallback_to_block` and null when there is no usable leaf (`selected_member_dead` or `no_healthy_candidate`). Clash `/proxies` exposes the same fields on its group document. A deliberate block selection is treated as policy.
+
 | Group view | Fields |
 | --- | --- |
 | List row | `id`, `name`, nullable `icon`, `config_revision`, `policy` (`kind`, `native`), `member_count`, `selection` (`tcp_member_id`, `udp_member_id`, each nullable) |

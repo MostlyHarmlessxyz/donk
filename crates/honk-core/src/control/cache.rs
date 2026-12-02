@@ -604,8 +604,10 @@ fn selector_startup_restores_named_snapshot_and_discards_ambiguous_choice() {
     restore_cached_selector(&restarted, &db, "g", SelectionNetwork::Tcp);
     let expected = SelectorMember::Node(node.id);
     assert_eq!(
-        restarted.selector_member_choice("g", SelectionNetwork::Tcp),
-        Some(expected.clone())
+        restarted
+            .get_selector_choice("g", SelectionNetwork::Tcp)
+            .as_deref(),
+        Some("chosen")
     );
     assert_eq!(
         db.load_network_selector("g", SelectionNetwork::Tcp)
@@ -627,7 +629,7 @@ fn selector_startup_restores_named_snapshot_and_discards_ambiguous_choice() {
     );
     restore_cached_selector(&ambiguous, &db, "g", SelectionNetwork::Udp);
     assert_eq!(
-        ambiguous.selector_member_choice("g", SelectionNetwork::Udp),
+        ambiguous.get_selector_choice("g", SelectionNetwork::Udp),
         None
     );
     assert!(

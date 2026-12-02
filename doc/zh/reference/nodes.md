@@ -289,7 +289,7 @@ protocol|host|port|credential-fingerprint|dial-shape
 
 调优参数与显示元数据不参与派生；例外是改变物理路径的 VLESS 多路复用上限。
 
-VMess 省略 `udp_over_tcp` 或设为 `false` 时沿用原节点 ID，包括 `network: tcp` 的节点。启用 UoT v2 会改变 ID。启用后仅允许 TCP 的节点与允许 UDP 的节点具有不同 ID。
+AEAD VMess 省略 `udp_over_tcp` 或设为 `false` 时沿用历史 ID，包括 `network: tcp` 的节点。旧版 VMess（`alterId > 0`）仅支持 TCP，且 alter ID 参与节点 ID 派生。UoT v2 需要 AEAD。启用 UoT v2 会改变 ID。启用后仅允许 TCP 的节点与允许 UDP 的节点具有不同 ID。
 
 XHTTP 身份还包含有效的 TLS/明文安全配置，以及全部已接受的规范 XHTTP 参数，包括 header、填充和 POST 间隔。输入别名、header 名称大小写与等价范围表示会在派生前规范化。新增 XHTTP 不改变已有 TCP/WS/gRPC 身份材料。
 

@@ -619,13 +619,15 @@ fn selector_migration_requires_unique_direct_name_after_id_changes() {
         let manager = GroupManager::new(&[group], &nodes);
         let migrated = manager.migrate_selector_choices_from(&old);
         assert_eq!(
-            manager.selector_member_choice("g", SelectionNetwork::Tcp),
-            expected
+            manager
+                .get_selector_choice("g", SelectionNetwork::Tcp)
+                .as_deref(),
+            expected.as_ref().map(|_| "retained")
         );
         assert_eq!(migrated.len(), 1);
         assert_eq!(migrated[0].member, expected);
         assert_eq!(
-            manager.selector_member_choice("g", SelectionNetwork::Udp),
+            manager.get_selector_choice("g", SelectionNetwork::Udp),
             None
         );
     }

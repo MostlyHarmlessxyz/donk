@@ -409,6 +409,8 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 组详情含 `config_revision`，但不带 `ETag`。`GET /groups/{groupId}/config` 返回 `{policy, config}`，并以该修订作为带引号的 `ETag`。组 ID 是进程生命周期内的随机身份：同名 reload 或重排会保留 ID，删除后重新添加会获得新 ID，重启后则要重新发现。它不用位置 UUID，也不用名称 hash。
 
+TCP/IPv4 选择降级时，列表和详情在 `runtime.x-honk` 中提供 `effective_leaf` 和 `degraded_reason`。降级至拦截（`fallback_to_block`）时，实际叶节点为 `block`；无可用叶节点（`selected_member_dead` 或 `no_healthy_candidate`）时为 null。Clash 的 `/proxies` 在组对象上提供相同字段。主动选中 `block` 属于策略行为。
+
 | 组视图 | 字段 |
 | --- | --- |
 | 列表行 | `id`、`name`、可空的 `icon`、`config_revision`、`policy`（`kind`、`native`）、`member_count`、`selection`（`tcp_member_id`、`udp_member_id`，均可空） |
@@ -854,12 +856,12 @@ HTTP `cold` 从拨号开始计时，包含适用的目标 TLS 握手，以及一
 | --- | --- |
 | 每项任务的成员 association | 64 |
 | 每项任务的结果行 | 256 |
-| 每项任务的并发测量 | 16（按需探测共用） |
+| 按需探测的并发测量 | 共享 16 个名额 |
 | 活动任务 | 4 |
 | 排队任务 | 16 |
 | 每个目标的任务 | 1 |
 | 准备、排队与测量 | 共用 12 分钟期限 |
-| 每个资源的每分钟请求数 | 唯一认证主体与全局各 30 次 |
+| 每个资源的每分钟请求数 | 唯一认证主体与全局各 6,657 次 |
 
 同一物理代理入口最多同时测量四次。AnyTLS 最多占用其中两个名额，相邻启动至少间隔 400 毫秒。Native 的单次 5 秒超时在放行后开始。延迟按探测类型定义。
 

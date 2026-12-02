@@ -289,7 +289,7 @@ Plaintext VLESS has a different identity from TLS. A REALITY key selects the aut
 
 Tuning and display metadata do not participate, except VLESS multiplex limits that change a physical path.
 
-VMess keeps its historical ID when `udp_over_tcp` is omitted or `false`, including for `network: tcp`. Enabling UoT v2 changes the ID. A UoT-enabled node restricted to TCP has a different ID from one that permits UDP.
+AEAD VMess keeps its historical ID when `udp_over_tcp` is omitted or `false`, including for `network: tcp`. Legacy VMess (`alterId > 0`) is TCP-only and the alter ID contributes to the node ID. UoT v2 requires AEAD. Enabling UoT v2 changes the ID. A UoT-enabled node restricted to TCP has a different ID from one that permits UDP.
 
 For XHTTP, identity also includes the effective TLS/plaintext posture and every accepted canonical XHTTP option, including headers, padding and POST pacing. Input aliases, header-name casing and equivalent range representations normalize before derivation. Existing TCP/WS/gRPC identity material is unchanged by adding XHTTP.
 

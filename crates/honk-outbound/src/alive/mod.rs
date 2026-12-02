@@ -1309,6 +1309,23 @@ mod trigger_tests {
         );
         set.finish_trigger_probe(same);
     }
+    #[test]
+    fn emergency_trigger_preserves_a_domain_requested_during_another_probe() {
+        let set = AliveDialerSet::new();
+        let node = Uuid::from_u128(7);
+        let mut receiver = set.take_trigger_rx().unwrap();
+        set.trigger_probe_node_only(node);
+        assert_eq!(receiver.try_recv(), Ok(node));
+        let (owner, tcp) = set.take_emergency_work(node).unwrap();
+        assert!(tcp.contains(EmergencyWork::TCP));
+        set.notify_check_dns_udp(node);
+        assert!(receiver.try_recv().is_err());
+        set.complete_emergency_work(node, &owner);
+        assert_eq!(receiver.try_recv(), Ok(node));
+        let (_, udp) = set.take_emergency_work(node).unwrap();
+        assert!(udp.contains(EmergencyWork::DNS_UDP));
+        assert!(!udp.contains(EmergencyWork::TCP));
+    }
 }
 
 #[cfg(test)]
