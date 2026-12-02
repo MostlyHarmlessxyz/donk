@@ -1,3 +1,4 @@
+mod bootstrap_cache;
 mod pressure;
 mod query;
 mod routing_dial;
@@ -123,6 +124,9 @@ fn test_group(
         final_outbound: None,
         exit: None,
         check_url: None,
+        check_http_method: None,
+        check_expect_status: None,
+        check_reject_location: None,
         check_interval: None,
         tolerance: 50,
         idle_timeout: None,

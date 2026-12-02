@@ -420,14 +420,14 @@ impl AliveDialerSet {
         concurrency: usize,
         cancel: &ProbeCancellation,
     ) {
-        let group_urls = self.group_check_urls();
-        if group_urls.is_empty() || cancel.is_cancelled() {
+        let group_specs = self.group_check_specs();
+        if group_specs.is_empty() || cancel.is_cancelled() {
             return;
         }
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
         let mut join_set = tokio::task::JoinSet::new();
         let native_epoch = self.health_epoch();
-        for (group, url) in group_urls {
+        for (group, spec) in group_specs {
             if cancel.is_cancelled() {
                 break;
             }
@@ -435,14 +435,14 @@ impl AliveDialerSet {
             if members.is_empty()
                 || members
                     .iter()
-                    .all(|member| self.is_alive_for_url(&member.tag, &url))
+                    .all(|member| self.is_alive_for_spec(&member.tag, &spec))
             {
                 continue;
             }
-            let idle = self.is_group_idle(&group);
+            let idle = self.is_custom_url_group_idle(&group, &spec);
             let all_dead = !members
                 .iter()
-                .any(|member| self.is_alive_for_url(&member.tag, &url));
+                .any(|member| self.is_alive_for_spec(&member.tag, &spec));
             let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 continue;
@@ -451,8 +451,8 @@ impl AliveDialerSet {
                 if cancel.is_cancelled() {
                     break;
                 }
-                if self.is_alive_for_url(&member.tag, &url)
-                    || !self.should_probe_url(&member.tag, &url)
+                if self.is_alive_for_spec(&member.tag, &spec)
+                    || !self.should_probe_spec(&member.tag, &spec)
                 {
                     continue;
                 }
@@ -463,14 +463,16 @@ impl AliveDialerSet {
                     continue;
                 }
                 let this = Arc::clone(self);
-                let url = url.clone();
+                let group = group.clone();
+                let spec = spec.clone();
                 let permit = Arc::clone(&semaphore);
                 join_set.spawn(async move {
                     let _p = permit.acquire().await;
-                    this.probe_node_with_url(
+                    this.probe_node_with_spec(
+                        &group,
                         &member.tag,
                         member.leaf,
-                        &url,
+                        &spec,
                         timeout,
                         member.native.zip(native_epoch),
                     )
@@ -491,13 +493,13 @@ impl AliveDialerSet {
         timeout: Duration,
         cancel: &ProbeCancellation,
     ) {
-        let group_urls = self.group_check_urls();
-        if group_urls.is_empty() || cancel.is_cancelled() {
+        let group_specs = self.group_check_specs();
+        if group_specs.is_empty() || cancel.is_cancelled() {
             return;
         }
         let native_epoch = self.health_epoch();
         let now = Instant::now();
-        for (group, url) in group_urls {
+        for (group, spec) in group_specs {
             if cancel.is_cancelled() {
                 break;
             }
@@ -505,10 +507,10 @@ impl AliveDialerSet {
             if !members.iter().any(|member| member.leaf == node_id) {
                 continue;
             }
-            let idle = self.is_group_idle(&group);
+            let idle = self.is_custom_url_group_idle(&group, &spec);
             let all_dead = !members
                 .iter()
-                .any(|member| self.is_alive_for_url(&member.tag, &url));
+                .any(|member| self.is_alive_for_spec(&member.tag, &spec));
             let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 continue;
@@ -529,14 +531,15 @@ impl AliveDialerSet {
                 if let Some(state) = self
                     .url_states
                     .write()
-                    .get_mut(&(member.tag.clone(), url.clone()))
+                    .get_mut(&(member.tag.clone(), spec.clone()))
                 {
                     state.cooldown_until = now;
                 }
-                self.probe_node_with_url(
+                self.probe_node_with_spec(
+                    &group,
                     &member.tag,
                     member.leaf,
-                    &url,
+                    &spec,
                     timeout,
                     member.native.zip(native_epoch),
                 )
@@ -555,17 +558,17 @@ impl AliveDialerSet {
             return;
         };
         let cancel = permit.cancellation();
-        let Some(url) = self.group_check_urls.read().get(group).cloned() else {
+        let Some(spec) = self.group_check_urls.read().get(group).cloned() else {
             return;
         };
         let members = self.url_members_for(group);
         if members.is_empty() || cancel.is_cancelled() {
             return;
         }
-        let idle = self.is_group_idle(group);
+        let idle = self.is_custom_url_group_idle(group, &spec);
         let all_dead = !members
             .iter()
-            .any(|member| self.is_alive_for_url(&member.tag, &url));
+            .any(|member| self.is_alive_for_spec(&member.tag, &spec));
         let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(group));
         if pinned.as_ref().is_some_and(HashSet::is_empty) {
             return;
@@ -587,19 +590,21 @@ impl AliveDialerSet {
             if let Some(state) = self
                 .url_states
                 .write()
-                .get_mut(&(member.tag.clone(), url.clone()))
+                .get_mut(&(member.tag.clone(), spec.clone()))
             {
                 state.cooldown_until = now;
             }
             let this = Arc::clone(self);
-            let url = url.clone();
+            let group_name = group.to_owned();
+            let spec = spec.clone();
             let permit = Arc::clone(&semaphore);
             join_set.spawn(async move {
                 let _p = permit.acquire().await;
-                this.probe_node_with_url(
+                this.probe_node_with_spec(
+                    &group_name,
                     &member.tag,
                     member.leaf,
-                    &url,
+                    &spec,
                     timeout,
                     member.native.zip(native_epoch),
                 )
@@ -679,8 +684,8 @@ impl AliveDialerSet {
         // recorded under the sub-group's tag (sing-box RealTag semantics),
         // so nested groups rank correctly even as sub-picks change.
         let native_epoch = self.health_epoch();
-        for (group, url) in self.group_check_urls() {
-            let idle = self.is_group_idle(&group);
+        for (group, spec) in self.group_check_specs() {
+            let idle = self.is_custom_url_group_idle(&group, &spec);
             let pinned = idle.then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 tracing::trace!(
@@ -696,18 +701,20 @@ impl AliveDialerSet {
                 {
                     continue;
                 }
-                if !self.should_probe_url(&member.tag, &url) {
+                if !self.should_probe_spec(&member.tag, &spec) {
                     continue;
                 }
                 let this = self.clone();
-                let url = url.clone();
+                let group = group.clone();
+                let spec = spec.clone();
                 let permit = semaphore.clone();
                 join_set.spawn(async move {
                     let _p = permit.acquire().await;
-                    this.probe_node_with_url(
+                    this.probe_node_with_spec(
+                        &group,
                         &member.tag,
                         member.leaf,
-                        &url,
+                        &spec,
                         timeout,
                         member.native.zip(native_epoch),
                     )
@@ -728,6 +735,45 @@ impl AliveDialerSet {
         timeout: Duration,
     ) -> tokio::task::JoinHandle<()> {
         self.spawn_health_check_loop_concurrent(interval, timeout, 10)
+    }
+
+    async fn run_emergency_probe(&self, id: Uuid, work: EmergencyWork, timeout: Duration) {
+        let Ok(permit) = self.acquire_health_probe() else {
+            return;
+        };
+        let cancel = permit.cancellation();
+        let tcp = work.contains(EmergencyWork::TCP);
+        let dns = work.contains(EmergencyWork::DNS_UDP);
+        let data = work.contains(EmergencyWork::DATA_UDP);
+        if let Some(entry) = self.states.write().get_mut(&id) {
+            for (domain, scheduled) in [
+                (ProbeDomain::Tcp, tcp),
+                (ProbeDomain::DnsUdp, dns),
+                (ProbeDomain::DataUdp, data),
+            ] {
+                if scheduled {
+                    for ipver in [IpVersion::V4, IpVersion::V6] {
+                        entry[alive_index(domain, ipver)].cooldown_until = Instant::now();
+                    }
+                }
+            }
+        }
+        if tcp {
+            self.probe_node(id, timeout).await;
+        }
+        if dns || data {
+            let registration = self.registered.read().nodes.get(&id).cloned();
+            let only = match (dns, data) {
+                (true, false) => Some(ProbeDomain::DnsUdp),
+                (false, true) => Some(ProbeDomain::DataUdp),
+                _ => None,
+            };
+            self.probe_node_udp_domains(id, timeout, registration, only)
+                .await;
+        }
+        if work.contains(EmergencyWork::CUSTOM_URLS) {
+            self.probe_triggered_custom_urls(id, timeout, &cancel).await;
+        }
     }
 
     /// Spawn periodic, recovery, and emergency probes through bounded worker
@@ -768,6 +814,7 @@ impl AliveDialerSet {
                 recovery_interval,
             );
             recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            this.wake_unprobed_assertion_groups();
             loop {
                 if *mode.borrow_and_update() != HealthMode::Running {
                     while let Some(result) = emergency_workers.join_next().await {
@@ -799,29 +846,13 @@ impl AliveDialerSet {
                     }
                     _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
                     node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
-                        if let Some(id) = node {
-                            {
-                                let mut states = this.states.write();
-                                // The emergency probe runs TCP only; UDP
-                                // backoff stays with the UDP domains.
-                                if let Some(entry) = states.get_mut(&id) {
-                                    for ipver in [IpVersion::V4, IpVersion::V6] {
-                                        entry[alive_index(ProbeDomain::Tcp, ipver)]
-                                            .cooldown_until = Instant::now();
-                                    }
-                                }
-                            }
+                        if let Some(id) = node
+                            && let Some((owner, work)) = this.take_emergency_work(id)
+                        {
                             let this = Arc::clone(&this);
                             emergency_workers.spawn(async move {
-                                if let Ok(permit) = this.acquire_health_probe() {
-                                    let cancel = permit.cancellation();
-                                    this.probe_node(id, timeout).await;
-                                    if this.take_trigger_custom_urls(id) {
-                                        this.probe_triggered_custom_urls(id, timeout, &cancel)
-                                            .await;
-                                    }
-                                }
-                                this.finish_trigger_probe(id);
+                                this.run_emergency_probe(id, work, timeout).await;
+                                this.complete_emergency_work(id, &owner);
                             });
                         }
                     }

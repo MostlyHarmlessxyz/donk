@@ -1,8 +1,11 @@
-//! VMess AEAD outbound handler (alterId = 0).
+//! VMess outbound handler: supports both AEAD (`alterId = 0`) and legacy MD5
+//! (`alterId >= 1`) handshakes with AES-128-GCM chunked body framing.
+
+mod relay;
+mod uot;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use async_trait::async_trait;
-use futures_util::FutureExt;
 use honk_config::node::Node;
 use md5::{Digest, Md5};
 use rand::Rng;
@@ -12,11 +15,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 use super::addr::{self, SocksAddr};
 use super::{
@@ -36,6 +39,8 @@ const SECURITY_AES128_GCM: u8 = 0x03;
 const CMD_TCP: u8 = 0x01;
 /// Suffix for cmd_key derivation (`vmess.Account.ID.CmdKey`).
 const CMD_KEY_SUFFIX: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
+/// Salt for iterative legacy alterId UUID derivation (`vmess.NewAlterIDs`).
+const ALTER_ID_SALT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
 /// Seed of the chained KDF (`aead/kdf.go` KDFSaltConstVMessAEADKDF).
 const KDF_SALT_SEED: &[u8] = b"VMess AEAD KDF";
 const KDF_SALT_AUTH_ID: &[u8] = b"AES Auth ID Encryption";
@@ -157,30 +162,38 @@ struct Session {
     resp_key: [u8; 16],
     resp_iv: [u8; 16],
     resp_header: u8,
+    legacy: bool,
     ambiguous_header_io: bool,
 }
 
 impl Session {
-    fn new(ambiguous_header_io: bool) -> Self {
+    fn with_mode(ambiguous_header_io: bool, legacy: bool) -> Self {
         let mut rng = rand::rng();
         let mut req_key = [0u8; 16];
         let mut req_iv = [0u8; 16];
         rng.fill_bytes(&mut req_key);
         rng.fill_bytes(&mut req_iv);
         // Response body keys derive from the request keys
-        // (encoding/client.go NewClientSession).
-        let resp_key: [u8; 16] = Sha256::digest(req_key)[..16]
-            .try_into()
-            .expect("sha256 > 16");
-        let resp_iv: [u8; 16] = Sha256::digest(req_iv)[..16]
-            .try_into()
-            .expect("sha256 > 16");
+        // (encoding/client.go NewClientSession): SHA-256 for AEAD, MD5 for legacy.
+        let (resp_key, resp_iv): ([u8; 16], [u8; 16]) = if legacy {
+            (Md5::digest(req_key).into(), Md5::digest(req_iv).into())
+        } else {
+            (
+                Sha256::digest(req_key)[..16]
+                    .try_into()
+                    .expect("sha256 > 16"),
+                Sha256::digest(req_iv)[..16]
+                    .try_into()
+                    .expect("sha256 > 16"),
+            )
+        };
         Self {
             req_key,
             req_iv,
             resp_key,
             resp_iv,
             resp_header: rng.random(),
+            legacy,
             ambiguous_header_io,
         }
     }
@@ -189,12 +202,76 @@ impl Session {
 /// The terminal relay failure, surfaced after any buffered application data.
 type RelayFailure = std::sync::Arc<std::sync::OnceLock<(std::io::ErrorKind, crate::SharedError)>>;
 
+#[derive(Default)]
+struct FlushFence {
+    flushed: u64,
+    closed: bool,
+    waiter: Option<(u64, Waker)>,
+}
+
+/// The relay owns closure even when its runtime aborts it before the first poll.
+struct RelayFence(Arc<parking_lot::Mutex<FlushFence>>);
+
+impl RelayFence {
+    fn advance(&self, through: u64) {
+        let mut fence = self.0.lock();
+        fence.flushed = through;
+        if fence
+            .waiter
+            .as_ref()
+            .is_some_and(|(end, _)| *end <= through)
+            && let Some((_, wake)) = fence.waiter.take()
+        {
+            drop(fence);
+            wake.wake();
+        }
+    }
+}
+
+impl Drop for RelayFence {
+    fn drop(&mut self) {
+        let mut fence = self.0.lock();
+        fence.closed = true;
+        let waiter = fence.waiter.take();
+        drop(fence);
+        if let Some((_, wake)) = waiter {
+            wake.wake();
+        }
+    }
+}
+
+#[derive(Default)]
+struct UotFlush {
+    fence: Arc<parking_lot::Mutex<FlushFence>>,
+    accepted: u64,
+}
+
+impl UotFlush {
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut fence = self.fence.lock();
+        if self.accepted <= fence.flushed {
+            return Poll::Ready(Ok(()));
+        }
+        if fence.closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if let Some((end, wake)) = &mut fence.waiter {
+            *end = self.accepted;
+            wake.clone_from(cx.waker());
+        } else {
+            fence.waiter = Some((self.accepted, cx.waker().clone()));
+        }
+        Poll::Pending
+    }
+}
+
 struct VmessStream {
     _relay: super::transport::RelayTask,
     inner: tokio::io::DuplexStream,
     failure: RelayFailure,
     pipe: super::transport::relay_upload::Writer,
     upload_done: super::transport::UploadEnd,
+    uot_flush: Option<Box<UotFlush>>,
 }
 
 impl VmessStream {
@@ -203,29 +280,49 @@ impl VmessStream {
         header_wire: Vec<u8>,
         session: Session,
     ) -> anyhow::Result<Self> {
+        Self::spawn(stream, (header_wire, session), None, None)
+    }
+
+    fn spawn(
+        stream: Box<dyn AsyncReadWrite>,
+        request: (Vec<u8>, Session),
+        uot_flush: Option<Box<UotFlush>>,
+        gate: Option<oneshot::Receiver<()>>,
+    ) -> anyhow::Result<Self> {
         let (inner, server) = tokio::io::duplex(65536);
         let failure = RelayFailure::default();
         let (pipe, reader) = super::transport::relay_upload::pipe();
         let (uploaded, upload_done) = super::transport::UploadEnd::channel();
+        let observer = match &uot_flush {
+            Some(_) => None,
+            None => crate::runtime::flow_observation::current(),
+        };
         let relay = vmess_relay_recorded(
             stream,
             server,
-            header_wire,
-            session,
+            request,
             failure.clone(),
             reader,
             uploaded,
+            uot_flush
+                .as_ref()
+                .map(|flush| RelayFence(Arc::clone(&flush.fence))),
         );
-        let relay = crate::runtime::flow_observation::scope(
-            crate::runtime::flow_observation::current(),
-            relay,
-        );
+        let relay = crate::runtime::flow_observation::scope(observer, async move {
+            if let Some(gate) = gate
+                && gate.await.is_err()
+            {
+                return;
+            }
+            relay.await;
+        });
         Ok(Self {
             _relay: super::transport::RelayTask::spawn(relay)?,
             inner,
             failure,
             pipe,
             upload_done,
+            uot_flush,
         })
     }
 
@@ -241,22 +338,22 @@ impl VmessStream {
 async fn vmess_relay_recorded(
     server: Box<dyn AsyncReadWrite>,
     mut client: tokio::io::DuplexStream,
-    header_wire: Vec<u8>,
-    session: Session,
+    request: (Vec<u8>, Session),
     failure: RelayFailure,
     pipe: super::transport::relay_upload::Reader,
     uploaded: tokio::sync::oneshot::Sender<std::io::Result<()>>,
+    fence: Option<RelayFence>,
 ) {
     let mut uploaded = Some(uploaded);
     let mut tail = Vec::new();
-    if let Err(error) = vmess_relay(
+    if let Err(error) = relay::run(
         server,
         &mut client,
-        header_wire,
-        session,
+        request,
         &pipe,
         &mut uploaded,
         &mut tail,
+        fence.as_ref(),
     )
     .await
     {
@@ -270,6 +367,7 @@ async fn vmess_relay_recorded(
             crate::SharedError::new(error.context("VMess relay failed")),
         ));
     }
+    drop(fence);
     if let Some(uploaded) = uploaded {
         let result = match failure.get() {
             Some((kind, cause)) => Err(std::io::Error::new(*kind, cause.clone())),
@@ -320,12 +418,23 @@ impl AsyncWrite for VmessStream {
             .pipe
             .poll_write(cx, |cx| Pin::new(inner).poll_write(cx, buf))
         {
+            Poll::Ready(Ok(n)) => {
+                if let Some(flush) = &mut this.uot_flush {
+                    flush.accepted += n as u64;
+                }
+                Poll::Ready(Ok(n))
+            }
             Poll::Ready(Err(error)) => Poll::Ready(Err(this.relay_error().unwrap_or(error))),
             other => other,
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Some(flush) = &mut self.uot_flush {
+            return flush
+                .poll(cx)
+                .map_err(|error| self.relay_error().unwrap_or(error));
+        }
         if std::task::ready!(self.pipe.poll_flush(cx)).is_err() {
             std::task::ready!(self.upload_done.poll(cx))
                 .map_err(|error| self.relay_error().unwrap_or(error))?;
@@ -487,25 +596,68 @@ impl VmessHandler {
         )
     }
 
-    /// Build the request header and return a proxy stream backed by a
-    /// duplex pipe + background relay task.
-    fn perform_handshake(
+    /// Derive the `n`-th legacy alterId UUID iteratively (`vmess.NewAlterIDs`).
+    fn derive_alter_id(primary: &[u8; 16], step: u16) -> [u8; 16] {
+        let mut current = *primary;
+        for _ in 0..step {
+            let mut h = Md5::new();
+            h.update(current);
+            h.update(ALTER_ID_SALT);
+            current = h.finalize().into();
+        }
+        current
+    }
+
+    fn hmac_md5(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
+        use hmac::Mac;
+        let mut mac = <hmac::Hmac<Md5>>::new_from_slice(key).expect("HMAC key length is free");
+        mac.update(msg);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Legacy VMess header IV: `MD5(ts_be || ts_be || ts_be || ts_be)`.
+    fn legacy_header_iv(ts_bytes: &[u8; 8]) -> [u8; 16] {
+        let mut h = Md5::new();
+        for _ in 0..4 {
+            h.update(ts_bytes);
+        }
+        h.finalize().into()
+    }
+
+    /// Legacy VMess request header (`alterId >= 1`):
+    /// `HMAC-MD5(auth_uuid, ts_be) || AES-128-CFB(cmd_key, MD5(ts_be * 4), plain)`.
+    fn seal_legacy_request_header(
+        cmd_key: &[u8; 16],
+        auth_uuid: &[u8; 16],
+        ts: u64,
+        plain: &[u8],
+    ) -> Vec<u8> {
+        let ts_bytes = ts.to_be_bytes();
+        let auth_token = Self::hmac_md5(auth_uuid, &ts_bytes);
+        let iv = Self::legacy_header_iv(&ts_bytes);
+        let encrypted = aes128_cfb_encrypt(cmd_key, &iv, plain);
+        let mut out = Vec::with_capacity(16 + encrypted.len());
+        out.extend_from_slice(&auth_token);
+        out.extend_from_slice(&encrypted);
+        out
+    }
+
+    fn request_header_with_alter_id(
         uuid_bytes: &[u8],
-        stream: Box<dyn AsyncReadWrite>,
+        alter_id: u16,
         target: SocketAddr,
         target_domain: Option<&str>,
         ambiguous_header_io: bool,
-    ) -> anyhow::Result<ProxyStream> {
+    ) -> anyhow::Result<(Vec<u8>, Session)> {
+        let legacy = alter_id > 0;
         let cmd_key = Self::derive_cmd_key(uuid_bytes);
-        let session = Session::new(ambiguous_header_io);
+        let session = Session::with_mode(ambiguous_header_io, legacy);
 
         let mut rng = rand::rng();
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let auth_id = Self::create_auth_id(&cmd_key, ts, rng.random());
-        let conn_nonce: [u8; 8] = rng.random();
         // dice.Roll(16): 0..=15 — the length lives in the high nibble.
         let padding_len: u8 = rng.random_range(0..16);
         let mut padding = vec![0u8; padding_len as usize];
@@ -513,8 +665,55 @@ impl VmessHandler {
 
         let plain =
             Self::build_header_plain(&session, padding_len, &padding, target, target_domain)?;
-        let header_wire = Self::seal_request_header(&cmd_key, &auth_id, &conn_nonce, &plain);
+        let header_wire = if legacy {
+            let primary: [u8; 16] = uuid_bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("VMess UUID must be 16 bytes"))?;
+            let step = rng.random_range(0..=alter_id);
+            let auth_uuid = Self::derive_alter_id(&primary, step);
+            Self::seal_legacy_request_header(&cmd_key, &auth_uuid, ts, &plain)
+        } else {
+            let auth_id = Self::create_auth_id(&cmd_key, ts, rng.random());
+            let conn_nonce: [u8; 8] = rng.random();
+            Self::seal_request_header(&cmd_key, &auth_id, &conn_nonce, &plain)
+        };
 
+        Ok((header_wire, session))
+    }
+
+    #[cfg(test)]
+    fn perform_handshake(
+        uuid_bytes: &[u8],
+        stream: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        ambiguous_header_io: bool,
+    ) -> anyhow::Result<ProxyStream> {
+        Self::perform_handshake_with_alter_id(
+            uuid_bytes,
+            0,
+            stream,
+            target,
+            target_domain,
+            ambiguous_header_io,
+        )
+    }
+
+    fn perform_handshake_with_alter_id(
+        uuid_bytes: &[u8],
+        alter_id: u16,
+        stream: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        ambiguous_header_io: bool,
+    ) -> anyhow::Result<ProxyStream> {
+        let (header_wire, session) = Self::request_header_with_alter_id(
+            uuid_bytes,
+            alter_id,
+            target,
+            target_domain,
+            ambiguous_header_io,
+        )?;
         Ok(ProxyStream {
             stream: Box::new(VmessStream::start(stream, header_wire, session)?),
             target_addr: target,
@@ -523,9 +722,65 @@ impl VmessHandler {
     }
 }
 
+fn aes128_cfb_encrypt(key: &[u8; 16], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    use aes_gcm::aes::cipher::BlockCipherEncrypt;
+    let cipher = aes_gcm::aes::Aes128::new_from_slice(key).expect("key length");
+    let mut out = Vec::with_capacity(plain.len());
+    let mut feedback = *iv;
+    for chunk in plain.chunks(16) {
+        let mut ks = feedback;
+        cipher.encrypt_block((&mut ks).into());
+        let mut next = [0u8; 16];
+        for (i, &b) in chunk.iter().enumerate() {
+            let c = b ^ ks[i];
+            out.push(c);
+            next[i] = c;
+        }
+        feedback = next;
+    }
+    out
+}
+
+struct Aes128CfbDecrypter {
+    cipher: aes_gcm::aes::Aes128,
+    feedback: [u8; 16],
+    ks: [u8; 16],
+    pos: usize,
+}
+
+impl Aes128CfbDecrypter {
+    fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: aes_gcm::aes::Aes128::new_from_slice(key).expect("key length"),
+            feedback: *iv,
+            ks: [0u8; 16],
+            pos: 16,
+        }
+    }
+
+    fn decrypt_in_place(&mut self, buf: &mut [u8]) {
+        use aes_gcm::aes::cipher::BlockCipherEncrypt;
+        for byte in buf.iter_mut() {
+            if self.pos == 16 {
+                self.ks = self.feedback;
+                self.cipher.encrypt_block((&mut self.ks).into());
+                self.pos = 0;
+            }
+            let ct = *byte;
+            *byte = ct ^ self.ks[self.pos];
+            self.feedback[self.pos] = ct;
+            self.pos += 1;
+        }
+    }
+}
+
 fn uuid(node: &Node) -> anyhow::Result<uuid::Uuid> {
     uuid::Uuid::parse_str(node.vmess().unwrap().uuid.as_deref().unwrap_or(""))
         .map_err(|error| anyhow::anyhow!("invalid VMess UUID: {}", error))
+}
+
+fn alter_id(node: &Node) -> u16 {
+    node.vmess().map_or(0, |config| config.alter_id)
 }
 
 #[async_trait]
@@ -540,7 +795,14 @@ impl TcpOutbound for VmessHandler {
         let uuid = uuid(node)?;
 
         let stream = super::transport::wrap_transport(node, None, connect_timeout).await?;
-        Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, false)
+        Self::perform_handshake_with_alter_id(
+            uuid.as_bytes(),
+            alter_id(node),
+            stream,
+            target,
+            target_domain,
+            false,
+        )
     }
 
     async fn dial_with_tcp(
@@ -554,7 +816,14 @@ impl TcpOutbound for VmessHandler {
         let uuid = uuid(node)?;
 
         let stream = super::transport::wrap_transport(node, Some(tcp), connect_timeout).await?;
-        Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, false)
+        Self::perform_handshake_with_alter_id(
+            uuid.as_bytes(),
+            alter_id(node),
+            stream,
+            target,
+            target_domain,
+            false,
+        )
     }
 
     async fn dial_runtime(
@@ -567,7 +836,14 @@ impl TcpOutbound for VmessHandler {
         let uuid = uuid(&runtime.node)?;
         let stream =
             super::transport::wrap_transport_runtime(&runtime, None, connect_timeout).await?;
-        Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, false)
+        Self::perform_handshake_with_alter_id(
+            uuid.as_bytes(),
+            alter_id(&runtime.node),
+            stream,
+            target,
+            target_domain,
+            false,
+        )
     }
 
     async fn dial_over(
@@ -582,8 +858,9 @@ impl TcpOutbound for VmessHandler {
         let stream = super::transport::wrap_tunnel(&runtime.node, carrier, options).await?;
         // Capture the route context before spawning the relay that reads the header.
         let ambiguous_header_io = ROUTED_CARRIER.try_with(|_| ()).is_ok();
-        Self::perform_handshake(
+        Self::perform_handshake_with_alter_id(
             uuid.as_bytes(),
+            alter_id(&runtime.node),
             stream,
             target,
             target_domain,
@@ -658,7 +935,7 @@ struct BodyChunks {
     ctx: boring::aead::AeadCtx,
     iv: [u8; 16],
     size: ShakeSizeParser,
-    count: u16,
+    next: Option<u16>,
 }
 
 impl BodyChunks {
@@ -670,214 +947,70 @@ impl BodyChunks {
             )?,
             iv: *iv,
             size: ShakeSizeParser::new(iv),
-            count: 0,
+            next: Some(0),
         })
+    }
+
+    fn take_nonce(&mut self) -> io::Result<[u8; 12]> {
+        let count = self.next.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "VMess AES-GCM nonce budget exhausted",
+            )
+        })?;
+        self.next = count.checked_add(1);
+        Ok(chunk_nonce(&self.iv, count))
+    }
+
+    fn into_terminator(mut self) -> io::Result<([u8; 12], boring::aead::AeadCtx)> {
+        Ok((self.take_nonce()?, self.ctx))
     }
 
     /// Seal one chunk: masked length field + AEAD(payload). An empty
     /// payload is the request-body termination chunk (Xray's outbound
     /// writes an empty MultiBuffer on upload EOF; without it the server
     /// keeps waiting for more request data).
-    fn seal_chunk(&mut self, payload: &[u8]) -> Vec<u8> {
+    fn seal_chunk(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
         debug_assert!(payload.len() <= CHUNK_MAX_LEN);
+        let nonce = self.take_nonce()?;
         let mut out = Vec::with_capacity(2 + payload.len() + GCM_TAG_LEN);
         out.extend_from_slice(&self.size.encode_len((payload.len() + GCM_TAG_LEN) as u16));
         out.extend_from_slice(payload);
         out.resize(out.len() + GCM_TAG_LEN, 0);
         let (body, tag) = out[2..].split_at_mut(payload.len());
         self.ctx
-            .seal_in_place(&chunk_nonce(&self.iv, self.count), body, tag, b"")
-            .expect("AES-128-GCM seal");
-        self.count = self.count.wrapping_add(1);
-        out
+            .seal_in_place(&nonce, body, tag, b"")
+            .map_err(io::Error::other)?;
+        Ok(out)
     }
 
     fn decode_len(&mut self, encoded: [u8; 2]) -> u16 {
         self.size.decode_len(encoded)
     }
 
-    /// Decrypt a chunk in place (ciphertext+tag → plaintext prefix) and
-    /// return the plaintext length.
-    fn open_chunk(&mut self, ct: &mut [u8]) -> anyhow::Result<usize> {
-        anyhow::ensure!(ct.len() >= GCM_TAG_LEN, "short VMess chunk");
-        let (body, tag) = ct.split_at_mut(ct.len() - GCM_TAG_LEN);
+    async fn read_chunk(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        length: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let nonce = self.take_nonce()?;
+        let payload_len = length
+            .checked_sub(GCM_TAG_LEN)
+            .ok_or_else(|| anyhow::anyhow!("short VMess chunk"))?;
+        let mut chunk = vec![0; length];
+        reader.read_exact(&mut chunk).await?;
+        let (body, tag) = chunk.split_at_mut(payload_len);
         self.ctx
-            .open_in_place(&chunk_nonce(&self.iv, self.count), body, tag, b"")
-            .map_err(|e| anyhow::anyhow!("VMess response chunk decrypt failed: {e}"))?;
-        self.count = self.count.wrapping_add(1);
-        Ok(body.len())
-    }
-}
-
-/// Background task that encrypts client→server data and decrypts
-/// server→client data using the VMess AEAD chunking format.
-async fn vmess_relay(
-    server: Box<dyn AsyncReadWrite>,
-    client: &mut tokio::io::DuplexStream,
-    header_wire: Vec<u8>,
-    session: Session,
-    pipe: &super::transport::relay_upload::Reader,
-    uploaded: &mut Option<tokio::sync::oneshot::Sender<std::io::Result<()>>>,
-    tail: &mut Vec<u8>,
-) -> anyhow::Result<()> {
-    let peer_end = super::transport::WsPeerEnd::for_stream(server.as_ref());
-    let omitted = AtomicBool::new(false);
-    let (mut server_read, mut server_write) = tokio::io::split(server);
-    let (mut client_read, mut client_write) = tokio::io::split(client);
-
-    let upload = async {
-        super::transport::write_request(&mut server_write, &header_wire).await?;
-
-        let mut body = BodyChunks::new(&session.req_key, &session.req_iv)?;
-        let mut buf = vec![0u8; CHUNK_MAX_LEN];
-        let mut relayed = 0u64;
-        loop {
-            let n = match client_read.read(&mut buf).now_or_never() {
-                Some(read) => read?,
-                None => {
-                    server_write.flush().await?;
-                    client_read.read(&mut buf).await?
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            relayed += n as u64;
-            let chunk = body.seal_chunk(&buf[..n]);
-            let writer = &mut server_write;
-            let bytes = &chunk;
-            pipe.forward(relayed, |flush| async move {
-                writer.write_all(bytes).await?;
-                if flush {
-                    writer.flush().await?;
-                }
-                Ok::<_, std::io::Error>(())
-            })
-            .await?;
-        }
-        let term = body.seal_chunk(&[]);
-        let mut remaining = term.as_slice();
-        let result = super::transport::relay_upload::scope(async {
-            server_write.write_all_buf(&mut remaining).await?;
-            server_write.flush().await
-        })
-        .await;
-        if let Err(error) = result {
-            if peer_end
-                .as_ref()
-                .is_some_and(|proof| proof.omitted(&error, term.len() - remaining.len()))
-            {
-                return Ok(true);
-            }
-            return Err(error.into());
-        }
-        if let Some(uploaded) = uploaded.take() {
-            let _ = uploaded.send(Ok(()));
-        }
-        Ok::<bool, anyhow::Error>(false)
-    };
-
-    let download = async {
-        let complete_header = read_response_header(&mut server_read, &session).await?;
-
-        let mut body = BodyChunks::new(&session.resp_key, &session.resp_iv)?;
-        let marker = loop {
-            let mut len_buf = [0u8; 2];
-            match server_read.read(&mut len_buf).await? {
-                0 => break None,
-                1 => {
-                    server_read.read_exact(&mut len_buf[1..]).await?;
-                }
-                _ => {}
-            }
-            let chunk_len = body.decode_len(len_buf) as usize;
-            // size == AEAD overhead is the server's termination chunk
-            // (AuthenticationReader.readInternal).
-            if chunk_len == GCM_TAG_LEN {
-                break peer_end
-                    .as_ref()
-                    .map(|_| (chunk_nonce(&body.iv, body.count), body.ctx));
-            }
-            if !(chunk_len > GCM_TAG_LEN && chunk_len <= CHUNK_MAX_LEN + GCM_TAG_LEN) {
-                return Err(crate::proxy::NodeFailure(
-                    anyhow::anyhow!("invalid VMess chunk size {chunk_len}")
+            .open_in_place(&nonce, body, tag, b"")
+            .map_err(|e| {
+                crate::proxy::NodeFailure(
+                    anyhow::anyhow!("VMess response chunk decrypt failed: {e}")
                         .context("VMess response body"),
                 )
-                .into());
-            }
-            let mut ct = vec![0u8; chunk_len];
-            server_read.read_exact(&mut ct).await?;
-            let n = body
-                .open_chunk(&mut ct)
-                .map_err(|error| crate::proxy::NodeFailure(error.context("VMess response body")))?;
-            let mut remaining = &ct[..n];
-            while tail.is_empty() && !remaining.is_empty() {
-                let write = std::future::poll_fn(|cx| {
-                    match Pin::new(&mut client_write).poll_write(cx, remaining) {
-                        Poll::Pending if omitted.load(Ordering::Relaxed) => Poll::Ready(None),
-                        result => result.map(Some),
-                    }
-                })
-                .await;
-                let Some(write) = write else {
-                    // Only the current record and the closed WS duplex can remain.
-                    tail.reserve_exact(remaining.len() + 65536);
-                    break;
-                };
-                let written = write?;
-                if written == 0 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-                }
-                remaining = &remaining[written..];
-            }
-            tail.extend_from_slice(remaining);
-        };
-        if !omitted.load(Ordering::Relaxed) {
-            client_write.shutdown().await?;
-        }
-        Ok::<_, anyhow::Error>((complete_header, marker))
-    };
-
-    let (peer_ended, (complete_header, marker)) = {
-        let mut upload = std::pin::pin!(upload);
-        let mut download = std::pin::pin!(download);
-        tokio::select! {
-            result = &mut upload => {
-                let peer_ended = result?;
-                if peer_ended {
-                    omitted.store(true, Ordering::Relaxed);
-                }
-                // Repoll even if download last waited for space in the application duplex.
-                (peer_ended, download.await?)
-            }
-            result = &mut download => {
-                let response = result?;
-                (upload.await?, response)
-            }
-        }
-    };
-    if peer_ended {
-        if !complete_header {
-            return Err(crate::proxy::NodeFailure(anyhow::anyhow!(
-                "invalid VMess response header command length"
-            ))
-            .into());
-        }
-        if let Some((nonce, cipher)) = marker {
-            // Ordinary VMess readers accept the length alone as EOF. Only the
-            // peer-close exception needs proof of the entire empty record.
-            let mut tag = [0u8; GCM_TAG_LEN];
-            server_read.read_exact(&mut tag).await?;
-            cipher
-                .open_in_place(&nonce, &mut [], &tag, b"")
-                .map_err(|error| {
-                    crate::proxy::NodeFailure(anyhow::anyhow!(
-                        "VMess response terminator decrypt failed: {error}"
-                    ))
-                })?;
-        }
+            })?;
+        chunk.truncate(payload_len);
+        Ok(chunk)
     }
-    Ok(())
 }
 
 fn response_header_fault(error: anyhow::Error) -> anyhow::Error {
@@ -915,12 +1048,41 @@ async fn read_response_header_tail(
     Ok(())
 }
 
-/// `DecodeResponseHeader`: AEAD-sealed length then AEAD-sealed payload,
-/// keyed from the response body key/IV with no AAD.
+/// `DecodeResponseHeader`: AEAD-sealed length+payload for `alterId = 0`, or
+/// AES-128-CFB 4-byte header + optional command data for legacy `alterId >= 1`.
 async fn read_response_header<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     session: &Session,
 ) -> anyhow::Result<bool> {
+    if session.legacy {
+        let mut hdr = [0u8; 4];
+        let received = reader
+            .read(&mut hdr)
+            .await
+            .map_err(|error| header_read_error(error, session.ambiguous_header_io))?;
+        if received == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        read_response_header_tail(reader, &mut hdr[received..], session.ambiguous_header_io)
+            .await?;
+        let mut decrypter = Aes128CfbDecrypter::new(&session.resp_key, &session.resp_iv);
+        decrypter.decrypt_in_place(&mut hdr);
+        if hdr[0] != session.resp_header {
+            return Err(response_header_fault(anyhow::anyhow!(
+                "unexpected legacy VMess response header byte {:#x}, expected {:#x}",
+                hdr[0],
+                session.resp_header
+            )));
+        }
+        let cmd_len = usize::from(hdr[3]);
+        if cmd_len > 0 {
+            let mut cmd_buf = vec![0u8; cmd_len];
+            read_response_header_tail(reader, &mut cmd_buf, session.ambiguous_header_io).await?;
+            decrypter.decrypt_in_place(&mut cmd_buf);
+        }
+        return Ok(true);
+    }
+
     let mut len_ct = [0u8; 2 + GCM_TAG_LEN];
     let received = reader
         .read(&mut len_ct)

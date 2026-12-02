@@ -22,7 +22,7 @@ use honk_core::dns::DnsResolver;
 use honk_core::proxy::ProxyRegistry;
 use honk_core::subscription::SubscriptionManager;
 use honk_outbound::reality::parse_reality_config;
-use honk_outbound::urltest::urltest_node;
+use honk_outbound::urltest::{HttpProbeAssertion, assertion_failure, urltest_node_with_assertion};
 use url::Url;
 use uuid::Uuid;
 
@@ -72,6 +72,7 @@ enum ProbeFailureKind {
     Exchange,
     Handler,
     Admission,
+    Assertion(&'static str),
 }
 
 impl ProbeFailureKind {
@@ -82,9 +83,15 @@ impl ProbeFailureKind {
             Self::Exchange => "exchange",
             Self::Handler => "handler",
             Self::Admission => "admission",
+            Self::Assertion(code) => code,
         }
     }
 }
+
+const GOOGLE_CN_CHECK_URL: &str = "https://www.google.com/";
+const GOOGLE_CN_CHECK_METHOD: &str = "GET";
+const GOOGLE_CN_EXPECT_STATUS: &str = "200";
+const GOOGLE_CN_REJECT_LOCATION: &str = "pref=hkredirect";
 
 #[derive(Args)]
 pub struct SubArgs {
@@ -104,6 +111,19 @@ pub struct SubArgs {
     /// Latency-test URL (defaults to https://www.gstatic.com/generate_204).
     #[arg(long)]
     pub url: Option<String>,
+    /// HTTP method for the --url probe (defaults to HEAD; GET when --check-google-cn is set).
+    #[arg(long)]
+    pub url_method: Option<String>,
+    /// Expected HTTP status codes/ranges for the --url probe (e.g. '200' or '200-299').
+    #[arg(long)]
+    pub expect_status: Option<String>,
+    /// Reject --url responses whose Location header contains this substring (ASCII case-insensitive).
+    #[arg(long)]
+    pub reject_location: Option<String>,
+    /// Preset for detecting Google mainland-China geolocation ("送中"):
+    /// GET https://www.google.com/ expecting status 200 and rejecting Location 'pref=hkredirect'.
+    #[arg(long, default_value_t = false)]
+    pub check_google_cn: bool,
     /// Per-probe timeout in seconds.
     #[arg(long, default_value_t = 5)]
     pub timeout: u64,
@@ -164,10 +184,14 @@ pub async fn run(args: SubArgs) -> anyhow::Result<()> {
         None
     };
     let timeout = Duration::from_secs(args.timeout);
+    let (url, url_method, assertion) = resolve_url_probe_config(&args)?;
+    let has_assertion = assertion.is_some();
     let targets = Arc::new(ProbeTargets {
         host: url_host.to_string(),
         port: url_port,
-        url: args.url,
+        url,
+        url_method,
+        assertion,
         timeout,
         v4: args.v4_target,
         v6: args.v6_target,
@@ -238,8 +262,17 @@ pub async fn run(args: SubArgs) -> anyhow::Result<()> {
         .get(latencies.len() / 2)
         .map(|v| format!("{v}ms"))
         .unwrap_or_else(|| "n/a".into());
+    let assert_fail = outcomes
+        .iter()
+        .filter(|o| matches!(&o.urltest, Some(Err(ProbeFailureKind::Assertion(_)))))
+        .count();
+    let assertion_note = if has_assertion {
+        format!(", assert-fail {assert_fail}")
+    } else {
+        String::new()
+    };
     println!(
-        "\n== {} node(s): v4-proxied {alive_v4}, v6-proxied {alive_v6}, udp-dns {alive_udp}, udp-quic {alive_quic}, urltest-ok {}, median latency {median}",
+        "\n== {} node(s): v4-proxied {alive_v4}, v6-proxied {alive_v6}, udp-dns {alive_udp}, udp-quic {alive_quic}, urltest-ok {}{assertion_note}, median latency {median}",
         outcomes.len(),
         latencies.len()
     );
@@ -470,7 +503,9 @@ async fn close_probe_guard(guard: Option<honk_outbound::runtime::EphemeralRuntim
 }
 
 fn classify_probe_dial_error(error: &anyhow::Error) -> ProbeFailureKind {
-    if error
+    if let Some(failure) = assertion_failure(error) {
+        ProbeFailureKind::Assertion(failure.code)
+    } else if error
         .chain()
         .any(|cause| cause.is::<honk_outbound::proxy::MissingProtocolHandler>())
     {
@@ -485,6 +520,8 @@ struct ProbeTargets {
     host: String,
     port: u16,
     url: Option<String>,
+    url_method: String,
+    assertion: Option<HttpProbeAssertion>,
     timeout: Duration,
     v4: Option<SocketAddr>,
     v6: Option<SocketAddr>,
@@ -574,6 +611,8 @@ async fn probe_node(registry: &ProxyRegistry, node: Node, targets: &ProbeTargets
                 runtimes,
                 &node,
                 targets.url.as_deref().unwrap_or_default(),
+                &targets.url_method,
+                targets.assertion.as_ref(),
                 targets.timeout,
             )
         ),
@@ -596,6 +635,8 @@ async fn probe_urltest(
     runtimes: Option<&honk_outbound::runtime::OutboundRuntimeRegistry>,
     node: &Node,
     url: &str,
+    method: &str,
+    assertion: Option<&HttpProbeAssertion>,
     timeout: Duration,
 ) -> Option<Result<Duration, ProbeFailureKind>> {
     let Some(entry) = registry.find(node.protocol()) else {
@@ -609,7 +650,14 @@ async fn probe_urltest(
         Ok(acquired) => acquired,
         Err(failure) => return Some(Err(failure)),
     };
-    let check = urltest_node(&runtime, entry.tcp.as_ref(), url, timeout);
+    let check = urltest_node_with_assertion(
+        &runtime,
+        entry.tcp.as_ref(),
+        url,
+        method,
+        assertion,
+        timeout,
+    );
     let measured = match runtimes {
         Some(runtimes) => runtimes.scope_dials(check).await,
         None => check.await,
@@ -783,6 +831,36 @@ fn split_host_port(s: &str) -> anyhow::Result<(&str, u16)> {
         .rsplit_once(':')
         .with_context(|| format!("target '{s}' must be host:port"))?;
     Ok((host, port.parse()?))
+}
+
+fn resolve_url_probe_config(
+    args: &SubArgs,
+) -> anyhow::Result<(Option<String>, String, Option<HttpProbeAssertion>)> {
+    let url = args
+        .url
+        .clone()
+        .or_else(|| args.check_google_cn.then(|| GOOGLE_CN_CHECK_URL.to_owned()));
+    let url_method = match args.url_method.as_deref() {
+        Some(method) => honk_config::check::normalize_http_check_method(method)
+            .map_err(|_| anyhow::anyhow!("invalid --url-method"))?,
+        None if args.check_google_cn => GOOGLE_CN_CHECK_METHOD.to_owned(),
+        None => String::new(),
+    };
+    let expect_status = args.expect_status.clone().or_else(|| {
+        args.check_google_cn
+            .then(|| GOOGLE_CN_EXPECT_STATUS.to_owned())
+    });
+    let reject_location = args.reject_location.clone().or_else(|| {
+        args.check_google_cn
+            .then(|| GOOGLE_CN_REJECT_LOCATION.to_owned())
+    });
+    let assertion = HttpProbeAssertion::from_spec(&honk_config::check::GroupCheckSpec {
+        url: url.clone().unwrap_or_default(),
+        http_method: (!url_method.is_empty()).then_some(url_method.clone()),
+        expect_status,
+        reject_location,
+    })?;
+    Ok((url, url_method, assertion))
 }
 
 #[cfg(test)]

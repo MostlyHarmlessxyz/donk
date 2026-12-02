@@ -39,6 +39,9 @@ group {
 | `final` | `null` | Target used when the policy has no eligible selection; see [`final`](#final). |
 | `exit` | `null` | Experimental. Append one [supported proxy hop](./nodes.md#proxy-chains) to the selected path. VLESS TCP multiplexing and hostname-based ECH discovery are unavailable on that hop. See [UDP path requirements](#udp-through-an-exit). An explicit `block` remains terminal. |
 | `check_url` | `null` | Per-group TCP health-check target for non-Selector policies; see [`check_url`](#check_url). |
+| `check_http_method` | `null` | HTTP method (`HEAD` or `GET`) used for the group's `check_url` probe; requires `check_url`; see [`check_http_method`](#check_http_method). |
+| `check_expect_status` | `null` | Comma-separated expected HTTP status codes or ranges (e.g. `200`, `200-299`) for `check_url`; requires `check_url`; see [`check_expect_status`](#check_expect_status). |
+| `check_reject_location` | `null` | ASCII case-insensitive substring that rejects a `check_url` response when present in any `Location` header; requires `check_url`; see [`check_reject_location`](#check_reject_location). |
 | `tolerance` | `50` | URLTest switch threshold in milliseconds; see [`tolerance`](#tolerance). |
 | `idle_timeout` | `null` | Seconds without a selection after which a group pauses member probes; see [`idle_timeout`](#idle_timeout). |
 | `interrupt_connections` | `false` | Closes affected live transports when the selection changes; see [`interrupt_connections`](#interrupt_connections). |
@@ -73,7 +76,7 @@ The value is an HTTP(S) URL; a target without a scheme uses HTTP. Comma-separate
 
 The default is `null`.
 
-Do not set it on a Selector: honk logs a warning and never probes the URL. The Selector still reads that URL's health for TCP, and an unprobed URL counts as healthy, so TCP health stops gating the group. The key does not affect UDP.
+Do not set it on a Selector: honk logs a warning and never probes the URL. The Selector still reads that URL's health for TCP, and an unprobed URL counts as healthy, so TCP health stops gating the group. Without response assertions, the key does not affect UDP.
 
 ```dae
 group {
@@ -81,6 +84,50 @@ group {
         filter: name('HK')
         policy: urltest
         check_url: 'https://probe.example:8443/check,192.0.2.10,2001:db8::10'
+    }
+}
+```
+
+### check_http_method
+
+HTTP method used for the measured request of a group's `check_url` probe.
+
+Accepted values are `HEAD` and `GET` (ASCII case-insensitive, normalized to uppercase). Setting `check_http_method` without `check_url` rejects the configuration. The default is `null`, which inherits `global.tcp_check_http_method`.
+
+The initial connection warm-up still uses `HEAD` and accepts any decoded final status in `200..500`. Some targets only return region-specific redirects or status codes to `GET`, so pair `check_http_method: GET` with `check_expect_status` or `check_reject_location` when inspecting responses.
+
+### check_expect_status
+
+Expected HTTP status codes or inclusive ranges for the group's `check_url` probe.
+
+The value is a comma-separated list of codes (`100`–`599`) or ascending ranges (`lo-hi`), such as `'200'` or `'200,204,300-399'`. Setting it without `check_url`, or with an invalid list, rejects the configuration. The default is `null`, which accepts `200..500`.
+
+### check_reject_location
+
+ASCII case-insensitive substring matched against every `Location` response header of the group's `check_url` probe.
+
+The value must be non-empty, at most 256 bytes, and contain no ASCII control characters (`CR`/`LF`/`NUL`). Setting it without `check_url` rejects the configuration. The default is `null`.
+
+When either `check_expect_status` or `check_reject_location` is configured:
+
+- Probes do not fall back to the warm-up `HEAD` sample if the measured request fails.
+- `check_reject_location` is evaluated before `check_expect_status`, producing failure reason `location_rejected` or `status_mismatch`.
+- A confirmed assertion failure excludes the member for that `(check_url, check_http_method, check_expect_status, check_reject_location)` specification immediately on the first failure (rather than waiting for three failures), logs one `WARN` on entry (`DEBUG` while persisting), and excludes the member from both TCP and UDP selection in groups using that specification.
+- Groups with response assertions probe eagerly from startup, reload (whenever the spec changes or an unprobed member joins), network changes, and periodic/recovery cycles even while idle (taking precedence over `idle_timeout`), so the first flow after a restart or refresh does not land on an unchecked member.
+- Clash `GET /group/{name}/delay` and `GET /proxies/{name}/delay` (for non-Selector groups with `check_url`) measure using the group's configured check specification (`check_url`, `check_http_method`, `check_expect_status`, `check_reject_location`) instead of the query `url`, omitting assertion-failing members from the delay map without marking nodes dead globally.
+- The global node health domains and other groups with a different specification are unaffected. The sole-leaf TCP last-resort rule never overrides an assertion exclusion, and assertion failures settle Score probe feedback neutrally.
+- Recovery requires two consecutive passing probes (logging `INFO` on recovery).
+- Clash `GET /proxies` and `GET /proxies/{name}` expose active exclusions on the group object under `excluded.<member>.{reason, detail}`. Native `GET /api/v1/groups` exposes configured assertion options under `config.x-honk` and records `location_rejected` / `status_mismatch` in `runtime.health[].error`.
+
+```dae
+group {
+    google-clean {
+        filter: name(keyword: 'US')
+        policy: score
+        check_url: 'https://www.google.com/'
+        check_http_method: GET
+        check_expect_status: '200'
+        check_reject_location: 'pref=hkredirect'
     }
 }
 ```
@@ -194,18 +241,18 @@ group {
 }
 ```
 
-TCP ranks by TCP probe latency, or by the group's `check_url` probes when set. UDP ranks by data UDP probe latency, then DNS UDP; a member without UDP measurements ranks last instead of borrowing its TCP latency. `check_url` does not affect UDP. Until any member has a UDP measurement, UDP reuses the group's TCP choice.
+TCP ranks by TCP probe latency, or by the group's `check_url` probes when set. UDP ranks by data UDP probe latency, then DNS UDP; a member without UDP measurements ranks last instead of borrowing its TCP latency. A plain `check_url` does not affect UDP, but a member excluded by `check_expect_status` or `check_reject_location` is excluded from both TCP and UDP selection in that group. Until any member has a UDP measurement, UDP reuses the group's TCP choice.
 
 Only missing or no-longer-member choices fall through to `default` or the first declared member. An existing chosen member without an eligible leaf does not fall back to a sibling, on either TCP or UDP: the only continuations are an explicit `final` or the same-leaf TCP last-resort rule below. A chosen nested group still applies its own policy, so URLTest may select another leaf inside that group.
 
 Each selected subgroup resolves its own explicit `final` before returning an empty result to its parent. This does not allow the parent to choose a different Selector sibling or to retry a terminal protocol refusal. For IPv6 targets, an ordinary selected leaf reachable through IPv4 proxy health is tried before a final route.
 
-UDP selection and Score comparison require an eligible path and matching health. A TCP-only node such as VMess can be part of a [multi-hop UDP path](#udp-through-an-exit) if it meets the path's TCP-hop requirements and the exit frames UDP. A Selector can proceed from an unavailable choice only through its configured `final`. Built-in `block` and target-specific UDP policy refusals remain terminal.
+UDP selection and Score comparison require an eligible path and matching health. A TCP-only node, including VMess with UoT v2 off, can be part of a [multi-hop UDP path](#udp-through-an-exit) if it meets the path's TCP-hop requirements and the exit frames UDP. VMess can itself be that exit when UoT v2 is enabled and its network permits UDP. A Selector can proceed from an unavailable choice only through its configured `final`. Built-in `block` and target-specific UDP policy refusals remain terminal.
 
 When distinct nodes share a display tag, name-based defaults and Clash writes bind the first matching member's `NodeId` in declaration order before health filtering. Native member IDs can select a particular direct member. Health cannot retarget either choice to a healthy same-name sibling.
 Named `final` nodes likewise resolve the first matching configuration declaration; a healthy duplicate cannot replace it. Selection and final-node health registration use that same identity.
 
-If a group has exactly one unique leaf, no `final`, and that leaf is excluded by TCP health, honk can still dial the same leaf as a last resort. It does so only when the current Selector choices lead to that leaf. This cannot bypass a chosen empty sub-group or imply a `direct` fallback. The node remains marked dead until real traffic or probes recover it; UDP keeps normal dead-member exclusion. honk logs a rate-limited warning when it serves a last resort (60s per group).
+If a group has exactly one unique leaf, no `final`, and that leaf is excluded by ordinary TCP health (not by a `check_expect_status` / `check_reject_location` assertion failure), honk can still dial the same leaf as a last resort. It does so only when the current Selector choices lead to that leaf. This cannot bypass a chosen empty sub-group or imply a `direct` fallback. The node remains marked dead until real traffic or probes recover it; UDP keeps normal dead-member exclusion. honk logs a rate-limited warning when it serves a last resort (60s per group).
 
 Every configured Selector TCP proxy leaf stays warm. After resolving its TCP choice, honk retains a reusable multiplexed session, a QUIC client, or one bare server TCP connection according to the leaf protocol. `direct` and `block` need no warm resource. The separate UDP warm set follows UDP selection.
 

@@ -2980,3 +2980,143 @@ async fn cached_idle_activity_slot_obeys_sync_idle_groups_generation_changes() {
     tokio::time::sleep(Duration::from_millis(65)).await;
     assert!(alive.is_group_idle("fb"));
 }
+
+#[test]
+fn test_group_check_assertion_excludes_tcp_and_udp_only_in_asserted_group() {
+    let (n_cn, n_clean) = (nid("us-13"), nid("us-11"));
+    let nodes = vec![make_node(n_cn, "us-13"), make_node(n_clean, "us-11")];
+    let url = "https://www.google.com/";
+
+    let mut google = make_group("google", GroupPolicy::URLTest, vec![n_cn, n_clean]);
+    google.check_url = Some(url.into());
+    google.check_http_method = Some("GET".into());
+    google.check_expect_status = Some("200".into());
+    google.check_reject_location = Some("pref=hkredirect".into());
+    let google_spec = google.check_spec().unwrap();
+
+    // Another group sharing the exact same check_url WITHOUT assertions.
+    let mut other = make_group("other", GroupPolicy::URLTest, vec![n_cn, n_clean]);
+    other.check_url = Some(url.into());
+    let other_spec = other.check_spec().unwrap();
+
+    // Sole-leaf group with assertion must fail closed (not serve CN node as last resort).
+    let mut sole = make_group("sole", GroupPolicy::URLTest, vec![n_cn]);
+    sole.check_url = Some(url.into());
+    sole.check_http_method = Some("GET".into());
+    sole.check_expect_status = Some("200".into());
+    sole.check_reject_location = Some("pref=hkredirect".into());
+
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.sync_group_check_specs(&[
+        ("google".into(), google_spec.clone()),
+        ("other".into(), other_spec.clone()),
+        ("sole".into(), google_spec.clone()),
+    ]);
+    // Make us-13 faster globally (TCP & UDP) and on plain check_url.
+    alive.record_probe_latency(
+        n_cn,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        Duration::from_millis(20),
+    );
+    alive.record_probe_latency(
+        n_clean,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        Duration::from_millis(80),
+    );
+    alive.record_probe_latency(
+        n_cn,
+        ProbeDomain::DataUdp,
+        IpVersion::V4,
+        Duration::from_millis(20),
+    );
+    alive.record_probe_latency(
+        n_clean,
+        ProbeDomain::DataUdp,
+        IpVersion::V4,
+        Duration::from_millis(80),
+    );
+    alive.record_url_probe_success_spec("us-13", &other_spec, Duration::from_millis(20));
+    alive.record_url_probe_success_spec("us-11", &other_spec, Duration::from_millis(80));
+    alive.record_url_probe_success_spec("us-11", &google_spec, Duration::from_millis(90));
+
+    // Exclude us-13 via assertion failure in google_spec.
+    alive.record_url_probe_assertion_failure(
+        "google",
+        "us-13",
+        n_cn,
+        &google_spec,
+        "location_rejected",
+        "HTTP 302 Location matched 'pref=hkredirect'".into(),
+    );
+
+    let manager = GroupManager::with_alive_set(&[google, other, sole], &nodes, Some(alive.clone()));
+
+    // In `google`: us-13 is excluded on BOTH TCP and UDP; us-11 wins.
+    assert_eq!(manager.select_node("google").unwrap().name, "us-11");
+    assert_eq!(
+        manager
+            .select_node_for_domain("google", ProbeDomain::DataUdp, IpVersion::V4)
+            .unwrap()
+            .name,
+        "us-11"
+    );
+    // In `other` (same URL, no assertion): us-13 stays alive and fastest on TCP and UDP!
+    assert_eq!(manager.select_node("other").unwrap().name, "us-13");
+    assert_eq!(
+        manager
+            .select_node_for_domain("other", ProbeDomain::DataUdp, IpVersion::V4)
+            .unwrap()
+            .name,
+        "us-13"
+    );
+    // Sole-leaf group with assertion-excluded member must fail closed (no last-resort leak).
+    assert!(manager.select_node("sole").is_none());
+}
+
+#[test]
+fn test_score_probe_feedback_separates_specs_with_same_url() {
+    let n1 = nid("n1");
+    let nodes = vec![make_node(n1, "n1")];
+    let url = "https://www.google.com/";
+
+    let mut plain = make_group("plain_score", GroupPolicy::Score, vec![n1]);
+    plain.check_url = Some(url.into());
+
+    let mut guarded = make_group("guarded_score", GroupPolicy::Score, vec![n1]);
+    guarded.check_url = Some(url.into());
+    guarded.check_http_method = Some("GET".into());
+    guarded.check_expect_status = Some("200".into());
+
+    let plain_spec = plain.check_spec().unwrap();
+    let guarded_spec = guarded.check_spec().unwrap();
+    let context =
+        ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
+
+    // Manager with only `guarded_score`: a plain-URL probe must NOT attribute to it.
+    let guarded_only = GroupManager::new(std::slice::from_ref(&guarded), &nodes);
+    assert!(
+        guarded_only
+            .feedback_for_http_probe_spec(n1, context.clone(), &plain_spec, "http://default")
+            .is_none()
+    );
+    assert!(
+        guarded_only
+            .feedback_for_http_probe_spec(n1, context.clone(), &guarded_spec, "http://default")
+            .is_some()
+    );
+
+    // Manager with only `plain_score`: a guarded-spec probe must NOT attribute to it.
+    let plain_only = GroupManager::new(std::slice::from_ref(&plain), &nodes);
+    assert!(
+        plain_only
+            .feedback_for_http_probe_spec(n1, context.clone(), &guarded_spec, "http://default")
+            .is_none()
+    );
+    assert!(
+        plain_only
+            .feedback_for_http_probe_spec(n1, context, &plain_spec, "http://default")
+            .is_some()
+    );
+}

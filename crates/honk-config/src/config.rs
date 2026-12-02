@@ -1113,6 +1113,76 @@ impl Config {
                     crate::node::Group::INVALID_ICON,
                 ));
             }
+            let has_check_url = group
+                .check_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty());
+            if let Some(method) = group.check_http_method.as_deref() {
+                if !has_check_url {
+                    return Err(config_validation_error(
+                        source,
+                        SettingPath::new("groups")
+                            .index(index + 1)
+                            .field("check_http_method"),
+                        "invalid-config-value",
+                        crate::node::Group::CHECK_OPTION_REQUIRES_URL,
+                    ));
+                }
+                if crate::check::normalize_http_check_method(method).is_err() {
+                    return Err(config_validation_error(
+                        source,
+                        SettingPath::new("groups")
+                            .index(index + 1)
+                            .field("check_http_method"),
+                        "invalid-config-value",
+                        crate::node::Group::INVALID_CHECK_METHOD,
+                    ));
+                }
+            }
+            if let Some(expect) = group.check_expect_status.as_deref() {
+                if !has_check_url {
+                    return Err(config_validation_error(
+                        source,
+                        SettingPath::new("groups")
+                            .index(index + 1)
+                            .field("check_expect_status"),
+                        "invalid-config-value",
+                        crate::node::Group::CHECK_OPTION_REQUIRES_URL,
+                    ));
+                }
+                if crate::check::StatusCodeSpec::parse(expect).is_err() {
+                    return Err(config_validation_error(
+                        source,
+                        SettingPath::new("groups")
+                            .index(index + 1)
+                            .field("check_expect_status"),
+                        "invalid-config-value",
+                        crate::node::Group::INVALID_CHECK_EXPECT_STATUS,
+                    ));
+                }
+            }
+            if let Some(reject) = group.check_reject_location.as_deref() {
+                if !has_check_url {
+                    return Err(config_validation_error(
+                        source,
+                        SettingPath::new("groups")
+                            .index(index + 1)
+                            .field("check_reject_location"),
+                        "invalid-config-value",
+                        crate::node::Group::CHECK_OPTION_REQUIRES_URL,
+                    ));
+                }
+                if crate::check::validate_check_reject_location(reject).is_err() {
+                    return Err(config_validation_error(
+                        source,
+                        SettingPath::new("groups")
+                            .index(index + 1)
+                            .field("check_reject_location"),
+                        "invalid-config-value",
+                        crate::node::Group::INVALID_CHECK_REJECT_LOCATION,
+                    ));
+                }
+            }
             if group.name.is_empty() {
                 return Err(config_validation_error(
                     source,
@@ -1628,6 +1698,9 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
                         "final_outbound",
                         "exit",
                         "check_url",
+                        "check_http_method",
+                        "check_expect_status",
+                        "check_reject_location",
                         "check_interval",
                         "tolerance",
                         "idle_timeout",
@@ -1680,6 +1753,7 @@ fn node_schema_field(field: &str) -> Option<&'static str> {
         "encryption" => "encryption",
         "vless_mode" => "vless_mode",
         "packet_encoding" => "packet_encoding",
+        "udp_over_tcp" => "udp_over_tcp",
         "multiplex" => "multiplex",
         "plugin" => "plugin",
         "plugin_opts" => "plugin_opts",
@@ -1710,6 +1784,7 @@ fn node_schema_field(field: &str) -> Option<&'static str> {
         "hy2_init_stream_recv_window" => "hy2_init_stream_recv_window",
         "hy2_init_conn_recv_window" => "hy2_init_conn_recv_window",
         "hy2_disable_mtu_discovery" => "hy2_disable_mtu_discovery",
+        "quic_disable_mtu_discovery" => "quic_disable_mtu_discovery",
         "quic_mtu" => "quic_mtu",
         "tuic_uuid" => "tuic_uuid",
         "tuic_password" => "tuic_password",

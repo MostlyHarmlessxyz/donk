@@ -890,11 +890,7 @@ fn parse_structured_subscription(
     {
         let groups = clash::extract_clash_group_names(root);
         emit_clash_proxies(proxies, &groups, subscription_id, &mut *emit);
-        let dns = yaml_value(root, "dns")
-            .filter(|value| !value.is_null())
-            .cloned()
-            .map(std::sync::Arc::new);
-        return Ok(Some(dns));
+        return Ok(Some(extract_clash_dns_source(root)));
     }
     match value {
         serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_) => {
@@ -1004,6 +1000,40 @@ fn yaml_value<'a>(mapping: &'a serde_yaml::Mapping, key: &str) -> Option<&'a ser
     mapping.get(key)
 }
 
+fn extract_clash_dns_source(
+    root: &serde_yaml::Mapping,
+) -> Option<std::sync::Arc<serde_yaml::Value>> {
+    let dns = yaml_value(root, "dns").filter(|value| !value.is_null());
+    let use_hosts_explicit_false = dns
+        .and_then(serde_yaml::Value::as_mapping)
+        .and_then(|map| yaml_value(map, "use-hosts"))
+        .and_then(serde_yaml::Value::as_bool)
+        == Some(false);
+    let hosts = if use_hosts_explicit_false {
+        None
+    } else {
+        yaml_value(root, "hosts").filter(|value| !value.is_null())
+    };
+    match (dns, hosts) {
+        (None, None) => None,
+        (Some(dns), None) => Some(std::sync::Arc::new(dns.clone())),
+        (Some(serde_yaml::Value::Mapping(map)), Some(hosts)) => {
+            let mut combined = map.clone();
+            let hosts_key = serde_yaml::Value::String("hosts".to_owned());
+            if !combined.contains_key(&hosts_key) {
+                combined.insert(hosts_key, hosts.clone());
+            }
+            Some(std::sync::Arc::new(serde_yaml::Value::Mapping(combined)))
+        }
+        (Some(dns), Some(_)) => Some(std::sync::Arc::new(dns.clone())),
+        (None, Some(hosts)) => {
+            let mut combined = serde_yaml::Mapping::new();
+            combined.insert(serde_yaml::Value::String("hosts".to_owned()), hosts.clone());
+            Some(std::sync::Arc::new(serde_yaml::Value::Mapping(combined)))
+        }
+    }
+}
+
 #[cfg(test)]
 fn parse_clash_proxies(
     proxies: &[serde_yaml::Value],
@@ -1088,12 +1118,7 @@ fn parse_clash_subscription(
         .map(clash::extract_clash_group_names)
         .unwrap_or_default();
     emit_clash_proxies(proxies, &groups, subscription_id, emit);
-    let dns = yaml
-        .as_mapping()
-        .and_then(|root| yaml_value(root, "dns"))
-        .filter(|value| !value.is_null())
-        .cloned()
-        .map(std::sync::Arc::new);
+    let dns = yaml.as_mapping().and_then(extract_clash_dns_source);
     Ok(dns)
 }
 

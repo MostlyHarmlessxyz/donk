@@ -443,3 +443,122 @@ fn unknown_configured_stream_transport_is_null() {
     assert_eq!(row["protocol"], "trojan");
     assert!(!row.to_string().contains("future-private-transport"));
 }
+
+#[test]
+fn group_check_assertions_appear_in_x_honk_revision_and_health_error() {
+    use honk_outbound::alive::{GroupProbeContext, HealthMeasurement, HealthState, ProbeDomain};
+
+    let mut config = fixture();
+    let node_id = config.nodes[0].id;
+    let rev_plain = Catalog::new(&config).snapshot().revision.clone();
+
+    let group_plain = Group {
+        name: "google".into(),
+        policy: GroupPolicy::URLTest,
+        nodes: vec![node_id],
+        check_url: Some("https://www.google.com/".into()),
+        ..Default::default()
+    };
+    config.groups.push(group_plain);
+    let rev_with_url = Catalog::new(&config).snapshot().revision.clone();
+
+    let manager_plain = GroupManager::new(&config.groups, &config.nodes);
+    let identity_plain = Catalog::new(&config).snapshot();
+    let plain_val = group_value(
+        &manager_plain,
+        manager_plain.group("google").unwrap(),
+        &identity_plain,
+        &AliveDialerSet::new(),
+        true,
+    );
+    assert!(plain_val["config"].get("x-honk").is_none());
+
+    let group_mut = config.groups.last_mut().unwrap();
+    group_mut.check_http_method = Some("GET".into());
+    group_mut.check_expect_status = Some("200".into());
+    group_mut.check_reject_location = Some("pref=hkredirect".into());
+    let rev_with_assertions = Catalog::new(&config).snapshot().revision.clone();
+    assert_ne!(rev_plain, rev_with_url);
+    assert_ne!(rev_with_url, rev_with_assertions);
+
+    let manager = GroupManager::new(&config.groups, &config.nodes);
+    let identity = Catalog::new(&config).snapshot();
+    let alive = AliveDialerSet::new();
+    alive.enable_health_history();
+    alive.register_node(
+        node_id,
+        config.nodes[0].name.clone(),
+        Some("127.0.0.1:1".into()),
+    );
+    let ticket = alive.probe_ticket(node_id);
+    assert!(alive.complete_probe(
+        &ticket,
+        Some(GroupProbeContext {
+            group_id: identity.groups["google"].parse().unwrap(),
+            member_id: node_id,
+        }),
+        HealthObservation::probe_with_error(
+            ProbeDomain::Tcp,
+            HealthMeasurement::HttpHeaders,
+            IpVersion::V4,
+            None,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(5),
+            Some("location_rejected"),
+        ),
+    ));
+
+    let val = group_value(
+        &manager,
+        manager.group("google").unwrap(),
+        &identity,
+        &alive,
+        true,
+    );
+    assert_eq!(
+        val["config"]["x-honk"],
+        json!({
+            "check_http_method": "GET",
+            "check_expect_status": "200",
+            "check_reject_location": "pref=hkredirect"
+        })
+    );
+    let health = val["runtime"]["health"].as_array().unwrap();
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0]["state"], json!(HealthState::Unavailable));
+    assert_eq!(health[0]["error"], "location_rejected");
+}
+
+#[test]
+fn native_group_summary_and_detail_report_degraded_selector() {
+    let mut config = fixture();
+    let selected = config.nodes[0].id;
+    config.groups.push(Group {
+        name: "degraded".into(),
+        nodes: config.nodes.iter().map(|node| node.id).collect(),
+        policy: GroupPolicy::Selector,
+        final_outbound: Some("block".into()),
+        ..Default::default()
+    });
+    let catalog = Catalog::new(&config);
+    let alive = Arc::new(AliveDialerSet::new());
+    let manager =
+        GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)));
+    let identity = catalog.snapshot();
+    let group = manager.group("degraded").unwrap();
+    assert!(
+        group_value(&manager, group, &identity, &alive, false)
+            .get("runtime")
+            .is_none()
+    );
+    alive.report_unavailable_forced(selected, ProbeDomain::Tcp, IpVersion::V4);
+    for full in [false, true] {
+        let row = group_value(&manager, group, &identity, &alive, full);
+        assert_eq!(
+            row["runtime"]["x-honk"],
+            json!({
+                "effective_leaf": "block",
+                "degraded_reason": "fallback_to_block"
+            })
+        );
+    }
+}

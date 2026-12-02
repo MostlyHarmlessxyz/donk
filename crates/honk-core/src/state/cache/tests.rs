@@ -13,8 +13,8 @@ fn selector_and_clash_state_round_trip() {
         db.load_network_selector("proxy", SelectionNetwork::Tcp)
             .is_none()
     );
-    db.save_network_selector("proxy", SelectionNetwork::Tcp, &member("a"));
-    db.save_network_selector("proxy", SelectionNetwork::Udp, &member("b"));
+    db.save_network_selector("proxy", SelectionNetwork::Tcp, Some(&member("a")), None);
+    db.save_network_selector("proxy", SelectionNetwork::Udp, Some(&member("b")), None);
     db.save_clash_mode("Global");
     db.save_clash_global("proxy");
     db.flush_pending().unwrap();
@@ -386,7 +386,7 @@ fn a_dropped_group_and_node_keep_their_rows_for_one_tick() {
     let db = CacheDb::open(Arc::clone(&state)).unwrap();
     let now = 1_700_000_000;
     for group in ["kept", "dropped"] {
-        db.save_network_selector(group, SelectionNetwork::Tcp, &member("m"));
+        db.save_network_selector(group, SelectionNetwork::Tcp, Some(&member("m")), None);
     }
     db.save_delay_samples(vec![
         ("kept-node".into(), 5, now),
@@ -499,4 +499,21 @@ async fn a_disabled_subscription_keeps_its_body_for_one_tick() {
         remaining,
         crate::subscription::SubscriptionStore::key(&kept)
     );
+}
+
+#[test]
+fn selector_cache_reads_legacy_node_encoding() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = CacheDb::in_dir(temp.path());
+    let uuid = uuid::Uuid::from_u128(10);
+    db.set(
+        Key::Selector("g".into(), network_name(SelectionNetwork::Tcp)),
+        format!(r#"{{"Node":"{uuid}"}}"#),
+    );
+    let record = db
+        .load_selector_record("g", SelectionNetwork::Tcp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.member, SelectorMember::Node(uuid));
+    assert!(record.node_name.is_none());
 }

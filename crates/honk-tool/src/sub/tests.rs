@@ -55,6 +55,8 @@ async fn udp_dns_resolution_timeout_does_not_abort_unrelated_probe() {
         host: address.ip().to_string(),
         port: address.port(),
         url: Some(format!("http://{address}/")),
+        url_method: String::new(),
+        assertion: None,
         timeout: Duration::from_millis(40),
         v4: Some(address),
         v6: Some(address),
@@ -131,6 +133,8 @@ async fn unavailable_vless_handler_refuses_before_target_resolution() {
             Some(&runtimes),
             &chain,
             "http://127.0.0.1:9/",
+            "",
+            None,
             timeout
         )
         .await,
@@ -333,6 +337,8 @@ fn timeout_targets(dns_port: u16, port: u16) -> ProbeTargets {
         host: "target.invalid".into(),
         port,
         url: None,
+        url_method: String::new(),
+        assertion: None,
         timeout: Duration::from_millis(1),
         v4: None,
         v6: None,
@@ -476,6 +482,8 @@ async fn slow_column_keeps_finished_sibling_results() {
         host: closed.ip().to_string(),
         port: closed.port(),
         url: Some(format!("http://{slow}/")),
+        url_method: String::new(),
+        assertion: None,
         timeout,
         v4: Some(closed),
         v6: Some(closed),
@@ -537,4 +545,126 @@ async fn chain_udp_probe_dials_through_bound_first_hop() {
     runtimes.shutdown().await;
     assert_eq!(result, Some(Err(ProbeFailureKind::Exchange)));
     assert!(accepted.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn check_google_cn_preset_and_assertion_rendering() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        sub: SubArgs,
+    }
+
+    let parsed = Wrapper::parse_from(["honk-tool", "sub.yaml", "--check-google-cn"]);
+    let (url, method, assertion) = resolve_url_probe_config(&parsed.sub).unwrap();
+    assert_eq!(url.as_deref(), Some("https://www.google.com/"));
+    assert_eq!(method, "GET");
+    let assertion = assertion.expect("google-cn preset must build an assertion");
+    assert!(assertion.expect_status.as_ref().unwrap().matches(200));
+    assert!(!assertion.expect_status.as_ref().unwrap().matches(302));
+    assert_eq!(
+        assertion.reject_location.as_deref(),
+        Some("pref=hkredirect")
+    );
+
+    // Explicit flags override the preset defaults.
+    let overridden = Wrapper::parse_from([
+        "honk-tool",
+        "sub.yaml",
+        "--check-google-cn",
+        "--url",
+        "http://127.0.0.1:8080/check",
+        "--expect-status",
+        "200,204",
+    ]);
+    let (url, method, assertion) = resolve_url_probe_config(&overridden.sub).unwrap();
+    assert_eq!(url.as_deref(), Some("http://127.0.0.1:8080/check"));
+    assert_eq!(method, "GET");
+    assert!(
+        assertion
+            .as_ref()
+            .unwrap()
+            .expect_status
+            .as_ref()
+            .unwrap()
+            .matches(204)
+    );
+
+    assert_eq!(
+        render_probe_result(
+            &Some(Err(ProbeFailureKind::Assertion("location_rejected"))),
+            "n/a"
+        ),
+        "FAIL(location_rejected)"
+    );
+    assert_eq!(
+        render_probe_result(
+            &Some(Err(ProbeFailureKind::Assertion("status_mismatch"))),
+            "n/a"
+        ),
+        "FAIL(status_mismatch)"
+    );
+}
+
+#[tokio::test]
+async fn urltest_probe_reports_location_rejected_assertion_failure() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut req_line = String::new();
+            let Ok(n) = reader.read_line(&mut req_line).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            loop {
+                let mut hdr = String::new();
+                match reader.read_line(&mut hdr).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let response: &[u8] = if req_line.starts_with("HEAD ") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com.hk/url?pref=hkredirect\r\nContent-Length: 0\r\n\r\n"
+            };
+            if reader.get_mut().write_all(response).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let assertion = HttpProbeAssertion::from_spec(&honk_config::check::GroupCheckSpec {
+        url: format!("http://{addr}/"),
+        http_method: Some("GET".into()),
+        expect_status: Some("200".into()),
+        reject_location: Some("pref=hkredirect".into()),
+    })
+    .unwrap();
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let result = probe_urltest(
+        &registry,
+        None,
+        &direct_node(),
+        &format!("http://{addr}/"),
+        "GET",
+        assertion.as_ref(),
+        Duration::from_secs(2),
+    )
+    .await;
+    server.abort();
+    assert_eq!(
+        result,
+        Some(Err(ProbeFailureKind::Assertion("location_rejected")))
+    );
 }

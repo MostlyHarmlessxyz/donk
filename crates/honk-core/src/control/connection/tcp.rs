@@ -54,15 +54,15 @@ impl ControlPlaneHandle {
     /// Emergency probes to recover a group with no available candidate: its
     /// leaves (sub-group tags carry no probe state) and its exit, whose death
     /// empties the group too.
-    pub(super) fn probe_unavailable_group(&self, group: &str) {
+    pub(super) fn probe_unavailable_group(&self, group: &str, domain: ProbeDomain) {
         let group_manager = self.group_manager.read().clone();
         for node in group_manager.leaf_nodes_in_group(group) {
-            self.alive_set.notify_check_tcp(node.id);
+            self.alive_set.notify_check_for_domain(node.id, domain);
         }
         if let Some(exit) = group_manager.group_exit(group)
             && self.alive_set.is_registered(exit)
         {
-            self.alive_set.notify_check_tcp(exit);
+            self.alive_set.notify_check_for_domain(exit, domain);
         }
     }
 
@@ -448,6 +448,14 @@ impl ControlPlaneHandle {
                 score_feedback
                     .retain(|key, _| candidates.iter().any(|target| target.key() == *key));
 
+                if only_block_nodes(candidates.iter().map(|target| &target.node)) {
+                    crate::control::group_degradation::warn(
+                        &generation_group_manager,
+                        &outbound_name,
+                        ProbeDomain::Tcp,
+                        health_ipver,
+                    );
+                }
                 if candidates.is_empty() {
                     observation.tcp_dial_mode(
                         dial_mode,
@@ -460,7 +468,7 @@ impl ControlPlaneHandle {
                         "No available candidate nodes for outbound '{}' ({})",
                         outbound_name, client_addr
                     );
-                    self.probe_unavailable_group(&outbound_name);
+                    self.probe_unavailable_group(&outbound_name, ProbeDomain::Tcp);
                     self.stats.record_error(&outbound_name, outbound_kind);
                     drop(outbound_guard);
                     #[cfg(feature = "native-api")]

@@ -53,8 +53,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y cmake libclang-dev
 
-      # routing::tests::test_geosite_* need geo assets (locally found at
-      # /etc/dae/geosite.dat; the runner has none).
+      # Keep the fixtures at the checkout root for the routing unit tests.
       - name: Read geo cache key
         id: geo-pins
         run: |
@@ -81,8 +80,8 @@ jobs:
           fi
           echo "$GEOSITE_SHA256  $geo_dir/geosite.dat" | sha256sum -c -
           echo "$GEOIP_SHA256  $geo_dir/geoip.dat" | sha256sum -c -
-          sudo install -D -m 0644 "$geo_dir/geosite.dat" /etc/dae/geosite.dat
-          sudo install -D -m 0644 "$geo_dir/geoip.dat" /etc/dae/geoip.dat
+          install -m 0644 "$geo_dir/geosite.dat" "$GITHUB_WORKSPACE/geosite.dat"
+          install -m 0644 "$geo_dir/geoip.dat" "$GITHUB_WORKSPACE/geoip.dat"
       - run: cargo test --workspace --no-fail-fast
 
   build-ebpf:
@@ -269,7 +268,8 @@ jobs:
           set -euo pipefail
           name="$ARTIFACT_NAME"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/honk-core" "dist/$name/"
+          # Package and Docker consumers expect the honk-core archive member.
+          cp "target/${{ matrix.target }}/release/donk" "dist/$name/honk-core"
           cp LICENSE README.md "dist/$name/"
           # Both editions keep their own notices. Their GPL-3.0-only license must
           # match the top-level LICENSE; lean variants embed neither edition.

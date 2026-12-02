@@ -531,7 +531,8 @@ impl ControlPlane {
         let new_has_direct_marks = new_router.has_direct_marks();
         let old_group_manager = self.group_manager.read().clone();
         let new_group_manager = prewritten_manager.unwrap_or_else(|| prepare_manager(&new_config));
-        new_group_manager.migrate_selector_choices_from(&old_group_manager);
+        let selector_migrations =
+            new_group_manager.migrate_selector_choices_from(&old_group_manager);
         // Build the outbound generation before DNS so every new runtime
         // snapshot captures its own immutable node/session ownership.
         // Nodes whose config survived the reload unchanged reuse the
@@ -876,12 +877,11 @@ impl ControlPlane {
                     &self.alive_set,
                 );
                 if let Some(ref db) = self.cache_db {
-                    let db_cb = Arc::clone(db);
-                    new_group_manager.set_persist_callback(Some(Arc::new(
-                        move |group, network, member| {
-                            db_cb.save_network_selector(group, network, member);
-                        },
-                    )));
+                    crate::control::cache::install_selector_cache(
+                        &new_group_manager,
+                        db,
+                        selector_migrations,
+                    );
                 }
                 new_group_manager.publish_score_membership();
                 new_group_manager
@@ -930,7 +930,11 @@ impl ControlPlane {
                     active_diagnostics.buckets.apply(diagnostic_update);
                     #[cfg(feature = "native-api")]
                     if let Some(native) = &self.native {
-                        self.alive_set.invalidate_group_health_observations();
+                        // `publish_group_probe_state` already reset group health observations
+                        // and rotated the probe epoch atomically under the same commit fence.
+                        // Calling `invalidate_group_health_observations()` here would clear
+                        // `epoch` back to `None` permanently and cause all subsequent manual
+                        // native probes (`complete_probe`) to drop their results.
                         if replaces_sources && let Some(owner) = &self.native_owner {
                             owner.activate(&config_guard);
                         }

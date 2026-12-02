@@ -20,7 +20,7 @@ use honk_config::{
     group::{Group, GroupPolicy},
 };
 use honk_outbound::{
-    alive::{AliveDialerSet, HealthAverages, HealthObservation},
+    alive::{AliveDialerSet, HealthAverages, HealthObservation, IpVersion, ProbeDomain},
     group::{GroupManager, GroupMember, SelectionNetwork},
 };
 use serde_json::{Value, json};
@@ -451,10 +451,14 @@ fn group_value(
         "config_revision": identity.revision,
         "policy": { "kind": group.policy.as_str(), "native": group.policy.as_str() }
     });
+    let degradation = manager.group_degradation(&group.name, ProbeDomain::Tcp, IpVersion::V4);
     if !full {
         result["member_count"] = json!(manager.group_members(&group.name).count());
         result["selection"] =
             json!({ "tcp_member_id": tcp["member_id"], "udp_member_id": udp["member_id"] });
+        if let Some(degradation) = degradation {
+            result["runtime"] = json!({"x-honk": degradation});
+        }
         return result;
     }
     let members: Vec<_> = manager
@@ -478,13 +482,33 @@ fn group_value(
         })
         .map(|member| member["id"].clone());
     result["members"] = json!(members);
-    result["config"] = json!({
+    let mut group_config = json!({
         "default_member_id": default_id, "final_outbound": group.final_outbound,
         "check_url": check_url(group), "check_interval": group.check_interval.filter(|value| *value > 0),
         "tolerance": tolerance(group), "idle_timeout": group.idle_timeout,
         "interrupt_connections": interrupt_connections(group)
     });
+    if group.check_http_method.is_some()
+        || group.check_expect_status.is_some()
+        || group.check_reject_location.is_some()
+    {
+        let mut ext = serde_json::Map::new();
+        if let Some(method) = &group.check_http_method {
+            ext.insert("check_http_method".into(), json!(method));
+        }
+        if let Some(expect) = &group.check_expect_status {
+            ext.insert("check_expect_status".into(), json!(expect));
+        }
+        if let Some(reject) = &group.check_reject_location {
+            ext.insert("check_reject_location".into(), json!(reject));
+        }
+        group_config["x-honk"] = Value::Object(ext);
+    }
+    result["config"] = group_config;
     result["runtime"] = json!({ "selection": { "tcp": tcp, "udp": udp }, "health": group_health(manager, group, identity, alive) });
+    if let Some(degradation) = degradation {
+        result["runtime"]["x-honk"] = json!(degradation);
+    }
     result["capabilities"] = json!({
         "can_select": group.policy == honk_config::group::GroupPolicy::Selector, "can_override": group.policy != honk_config::group::GroupPolicy::Selector, "supports_nested_groups": true,
         "mutable_config": [], "probe_transports": ["tcp", "udp"]

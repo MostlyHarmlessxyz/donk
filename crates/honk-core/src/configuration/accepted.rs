@@ -6,36 +6,10 @@ use std::time::SystemTime;
 use honk_config::parser::{SourceLimits, SourceSnapshot};
 use parking_lot::{Mutex, RwLock};
 
-use super::digest;
+use super::{DependencySnapshot, digest};
 
 pub(crate) const MAX_SOURCE_BYTES: usize = SourceLimits::DEFAULT.max_bytes;
 pub(crate) const MAX_SOURCES: usize = SourceLimits::DEFAULT.max_sources;
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum DependencyReader {
-    Hosts(usize, String),
-    Ech(usize, String),
-    Subscription(usize),
-    Geo(&'static str),
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct DependencySnapshot {
-    pub(crate) path: PathBuf,
-    pub(crate) sha256: String,
-    pub(crate) bytes: usize,
-    /// Runtime assets remain fingerprinted but do not consume the operator source budget.
-    pub(crate) asset: bool,
-    pub(crate) readers: Vec<DependencyReader>,
-}
-
-impl std::fmt::Debug for DependencySnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DependencySnapshot")
-            .field("bytes", &self.bytes)
-            .finish_non_exhaustive()
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct SourceUpdate {

@@ -16,27 +16,28 @@ pub(super) async fn execute(
         }
     }
     let context = &plan.context;
-    let mut pending = plan.attempts.iter();
-    let mut running = futures::stream::FuturesUnordered::new();
-    loop {
-        while running.len() < honk_outbound::urltest::URLTEST_MAX_CONCURRENT
-            && let Some(attempt) = pending.next()
-        {
+    let mut running: futures::stream::FuturesUnordered<_> = plan
+        .attempts
+        .iter()
+        .map(|attempt| {
             let stop = stop.clone();
-            running.push(async move {
-                if *stop.borrow() {
-                    return (attempt, Err("cancelled"));
-                }
-                if Instant::now() >= deadline {
-                    return (attempt, Err("deadline"));
-                }
-                let outcome = attempt_wire(context, attempt, deadline, stop).await;
-                (attempt, Ok(outcome))
-            });
-        }
-        let Some((attempt, outcome)) = running.next().await else {
-            break;
-        };
+            async move {
+                let permit = bounded(
+                    deadline,
+                    stop.clone(),
+                    honk_outbound::urltest::ProbePeerLimiter::shared().acquire(&attempt.peer),
+                )
+                .await;
+                let outcome = match permit {
+                    Ok(_permit) => Ok(attempt_wire(context, attempt, deadline, stop).await),
+                    Err(_) if *stop.borrow() => Err("cancelled"),
+                    Err(_) => Err("deadline"),
+                };
+                (attempt, outcome)
+            }
+        })
+        .collect();
+    while let Some((attempt, outcome)) = running.next().await {
         let candidate = &attempt.candidate;
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -103,9 +104,16 @@ pub(super) async fn execute(
                 Target::Node { .. } => None,
             };
             row.health_updated = completed
-                && state
-                    .alive_set
-                    .complete_probe(&candidate.ticket, context, observation);
+                && match context {
+                    Some(context) => state.alive_set.complete_probe(
+                        &candidate.ticket,
+                        Some(context),
+                        observation,
+                    ),
+                    None => state
+                        .alive_set
+                        .complete_config_node_probe(&candidate.ticket, observation),
+                };
             row.state = if sample.is_some() {
                 "healthy"
             } else if completed {
@@ -204,6 +212,10 @@ impl AttemptOutcome {
         }
     }
 }
+/// Cap each individual probe attempt so slow or dead nodes cannot monopolize
+/// concurrency slots until the whole job deadline expires.
+pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn attempt_wire(
     plan: &Context,
     attempt: &Attempt,
@@ -213,13 +225,23 @@ async fn attempt_wire(
     let addr = attempt.addr;
     let candidate = &attempt.candidate;
     if plan.spec.kind == Kind::TcpConnect {
-        let result = bounded(deadline, cancel.clone(), async {
-            let _permit = plan.registry.acquire_dial_permit().await;
+        let _permit = match bounded(
+            deadline,
+            cancel.clone(),
+            plan.registry.acquire_dial_permit(),
+        )
+        .await
+        {
+            Ok(permit) => permit,
+            Err(error) => return AttemptOutcome::completed(Err(error.into()), deadline, &cancel),
+        };
+        let attempt_deadline = (Instant::now() + ATTEMPT_TIMEOUT).min(deadline);
+        let result = bounded(attempt_deadline, cancel.clone(), async {
             let start = std::time::Instant::now();
             let socket = honk_outbound::util::connect_marked_addr(
                 addr,
                 Some(honk_outbound::util::bypass_mark()),
-                deadline.saturating_duration_since(Instant::now()),
+                attempt_deadline.saturating_duration_since(Instant::now()),
             )
             .await?;
             let sample = ProbeMeasurement {
@@ -234,6 +256,7 @@ async fn attempt_wire(
         .and_then(|result| result);
         return AttemptOutcome::completed(result, deadline, &cancel);
     }
+    let attempt_deadline = (Instant::now() + ATTEMPT_TIMEOUT).min(deadline);
     let Some(entry) = plan.proxy_registry.find(candidate.node.protocol()) else {
         return AttemptOutcome::refused();
     };
@@ -247,9 +270,9 @@ async fn attempt_wire(
     let result = {
         let operation = std::pin::pin!(async {
             if plan.spec.kind == Kind::Http {
-                let timeout = deadline.saturating_duration_since(Instant::now());
+                let timeout = attempt_deadline.saturating_duration_since(Instant::now());
                 bounded(
-                    deadline,
+                    attempt_deadline,
                     cancel.clone(),
                     honk_outbound::urltest::measure_pinned_http_probe(
                         &runtime,
@@ -262,10 +285,10 @@ async fn attempt_wire(
                 )
                 .await?
             } else {
-                bounded(deadline, cancel.clone(), async {
+                bounded(attempt_deadline, cancel.clone(), async {
                     let connect_timeout =
                         Duration::from_millis(plan.config.global.connect_timeout_ms)
-                            .min(deadline.saturating_duration_since(Instant::now()));
+                            .min(attempt_deadline.saturating_duration_since(Instant::now()));
                     match candidate.transport {
                         Transport::Tcp => {
                             let mut proxy = entry

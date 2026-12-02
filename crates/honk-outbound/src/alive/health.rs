@@ -1,8 +1,9 @@
 use super::collection::{SLOW_DIAL_STREAK_MAX, TrafficVerdict};
 use super::{
-    AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, GRACE_PERIOD, IpVersion, MAX_PROBE_BACKOFF_FAILURES,
-    MAX_PROBE_HISTORY, ProbeDomain, ProbeRecord, RECOVERY_SUCCESSES_NEEDED, alive_index,
-    probe_backoff, probe_failure_threshold, traffic_failure_threshold,
+    AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, EmergencyWork, GRACE_PERIOD, IpVersion,
+    MAX_PROBE_BACKOFF_FAILURES, MAX_PROBE_HISTORY, ProbeDomain, ProbeRecord,
+    RECOVERY_SUCCESSES_NEEDED, alive_index, probe_backoff, probe_failure_threshold,
+    traffic_failure_threshold,
 };
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::time::{Duration, Instant};
@@ -447,26 +448,24 @@ impl AliveDialerSet {
         (!was_alive).then_some(move || self.push_ebpf(node_id, domain, ipver, true))
     }
 
-    /// Trigger an emergency TCP health check on this node.
-    /// Rate-limited to once per EMERGENCY_PROBE_COOLDOWN to protect the worker pool.
+    /// Wake the TCP health check and its custom group URL checks.
     pub fn notify_check_tcp(&self, node_id: Uuid) {
-        let now = Instant::now();
-        let mut last = self.last_emergency_tcp.lock();
-        if let Some(prev) = last.get(&node_id)
-            && now.duration_since(*prev) < EMERGENCY_PROBE_COOLDOWN
-        {
-            return;
-        }
-        last.insert(node_id, now);
-        drop(last);
-        self.trigger_probe(node_id);
+        self.notify_check_for_domain(node_id, ProbeDomain::Tcp);
     }
 
-    /// Trigger an emergency DNS UDP health check on this node.
-    /// Rate-limited to once per EMERGENCY_PROBE_COOLDOWN.
+    /// Wake the DNS UDP check independently of TCP and data UDP.
     pub fn notify_check_dns_udp(&self, node_id: Uuid) {
+        self.notify_check_for_domain(node_id, ProbeDomain::DnsUdp);
+    }
+
+    pub fn notify_check_for_domain(&self, node_id: Uuid, domain: ProbeDomain) {
+        let last = match domain {
+            ProbeDomain::Tcp => &self.last_emergency_tcp,
+            ProbeDomain::DnsUdp => &self.last_emergency_udp,
+            ProbeDomain::DataUdp => &self.last_emergency_data_udp,
+        };
         let now = Instant::now();
-        let mut last = self.last_emergency_udp.lock();
+        let mut last = last.lock();
         if let Some(prev) = last.get(&node_id)
             && now.duration_since(*prev) < EMERGENCY_PROBE_COOLDOWN
         {
@@ -474,7 +473,11 @@ impl AliveDialerSet {
         }
         last.insert(node_id, now);
         drop(last);
-        self.trigger_probe(node_id);
+        match domain {
+            ProbeDomain::Tcp => self.trigger_probe(node_id),
+            ProbeDomain::DnsUdp => self.enqueue_trigger_probe(node_id, EmergencyWork::DNS_UDP),
+            ProbeDomain::DataUdp => self.enqueue_trigger_probe(node_id, EmergencyWork::DATA_UDP),
+        }
     }
 
     /// Whether this node is in deep backoff (MAX_PROBE_BACKOFF_FAILURES

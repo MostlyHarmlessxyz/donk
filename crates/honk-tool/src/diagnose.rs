@@ -6,7 +6,6 @@
 use std::{ffi::OsString, io, path::PathBuf};
 
 use clap::Args;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Args)]
 pub struct DiagnoseArgs {
@@ -78,9 +77,23 @@ pub async fn run(args: DiagnoseArgs) -> anyhow::Result<()> {
     }
 
     if !args.api.is_empty() {
-        let url = format!("{}/version", args.api.trim_end_matches('/'));
-        match reqwest_get(&url, args.secret.as_deref()).await {
-            Ok(body) => println!("[ok] clash API {}: {}", args.api, body.trim()),
+        let api = args.api.trim_end_matches('/');
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        match api_get(&client, &format!("{api}/version"), args.secret.as_deref()).await {
+            Ok(body) => {
+                println!("[ok] clash API {}: {}", args.api, body.trim());
+                match check_group_health(&client, api, args.secret.as_deref()).await {
+                    Ok(degraded) => issues += degraded,
+                    Err(error) => {
+                        println!("[FAIL] clash API {api}/proxies: {error}");
+                        issues += 1;
+                    }
+                }
+            }
             Err(e) => {
                 println!("[FAIL] clash API {}: {}", args.api, e);
                 issues += 1;
@@ -147,53 +160,56 @@ fn run_cmd(cmd: &str, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Minimal GET helper (avoids pulling reqwest into the tool for one call).
-async fn reqwest_get(url: &str, secret: Option<&str>) -> anyhow::Result<String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow::anyhow!("only http:// API URLs are supported"))?;
-    let (host, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let stream = tokio::net::TcpStream::connect(host).await?;
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
-    if let Some(secret) = secret {
-        request.push_str("Authorization: Bearer ");
-        request.push_str(secret);
-        request.push_str("\r\n");
-    }
-    request.push_str("\r\n");
-    writer.write_all(request.as_bytes()).await?;
-
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    let mut status = line.split_whitespace();
+async fn api_get(
+    client: &reqwest::Client,
+    url: &str,
+    secret: Option<&str>,
+) -> anyhow::Result<String> {
     anyhow::ensure!(
-        matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")),
-        "invalid HTTP status line"
+        url.starts_with("http://"),
+        "only http:// API URLs are supported"
     );
-    let code = status
-        .next()
-        .filter(|code| code.len() == 3)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| anyhow::anyhow!("invalid HTTP status code"))?;
-    anyhow::ensure!((200..300).contains(&code), "{}", line.trim_end());
-    loop {
-        line.clear();
+    let mut request = client.get(url);
+    if let Some(secret) = secret {
+        request = request.bearer_auth(secret);
+    }
+    let mut response = request.send().await?;
+    let status = response.status();
+    anyhow::ensure!(status.is_success(), "{:?} {status}", response.version());
+    const MAX_BODY: usize = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
         anyhow::ensure!(
-            reader.read_line(&mut line).await? != 0,
-            "incomplete HTTP response headers"
+            chunk.len() <= MAX_BODY - bytes.len(),
+            "API response too large"
         );
-        if line == "\r\n" || line == "\n" {
-            break;
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+async fn check_group_health(
+    client: &reqwest::Client,
+    api: &str,
+    secret: Option<&str>,
+) -> anyhow::Result<usize> {
+    let body = api_get(client, &format!("{api}/proxies"), secret).await?;
+    let value: serde_json::Value = serde_json::from_str(&body)?;
+    let proxies = value["proxies"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("missing proxies object"))?;
+    let mut issues = 0;
+    for (group, proxy) in proxies {
+        if let Some(reason) = proxy["degraded_reason"].as_str() {
+            let leaf = proxy["effective_leaf"].as_str().unwrap_or("(none)");
+            println!("[FAIL] outbound group {group:?}: {reason} (effective leaf: {leaf:?})");
+            issues += 1;
         }
     }
-    let mut body = String::new();
-    reader.read_to_string(&mut body).await?;
-    Ok(body)
+    if issues == 0 {
+        println!("[ok] clash API reports no degraded outbound groups");
+    }
+    Ok(issues)
 }
 
 #[cfg(test)]

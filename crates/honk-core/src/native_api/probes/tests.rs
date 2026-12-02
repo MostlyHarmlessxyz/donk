@@ -878,3 +878,12 @@ async fn ipv6_raw_probe_dials_the_requested_family_without_ipv4_fallback() {
             .all(|sample| sample.ip_version == IpVersion::V6)
     );
 }
+
+#[test]
+fn job_deadline_covers_maximum_same_ingress_anytls_batch() {
+    let max_attempts = MAX_MEMBERS * 4;
+    assert_eq!(max_attempts, MAX_RESULTS);
+    let last_completion =
+        wire::ATTEMPT_TIMEOUT * (max_attempts as u32).div_ceil(2) + Duration::from_millis(400);
+    assert!(DEADLINE > last_completion);
+}

@@ -34,7 +34,7 @@ use honk_outbound::alive::{AliveDialerSet, HealthCheckError, IpVersion, ProbeDom
 use honk_outbound::group::SelectionNetwork;
 use honk_outbound::group::{GroupManager, SharedGroupManager};
 use honk_outbound::urltest::{
-    urltest_group_with_feedback, urltest_node_in_generation_with_feedback,
+    urltest_group_with_feedback, urltest_group_with_spec, urltest_node_in_generation_with_feedback,
 };
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -491,6 +491,29 @@ fn build_group_proxy_info(
         "now": now,
         "history": history,
     });
+    if let Some(degradation) =
+        group_manager.group_degradation(&group.name, ProbeDomain::Tcp, IpVersion::V4)
+    {
+        info["effective_leaf"] = serde_json::json!(degradation.effective_leaf);
+        info["degraded_reason"] = serde_json::json!(degradation.degraded_reason);
+    }
+    if let Some(spec) = group.check_spec() {
+        let mut excluded = serde_json::Map::new();
+        for name in &node_names {
+            if let Some(reason) = alive_set.url_exclusion_for_spec(name, &spec) {
+                excluded.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "reason": reason.code,
+                        "detail": reason.detail,
+                    }),
+                );
+            }
+        }
+        if !excluded.is_empty() {
+            info["excluded"] = serde_json::Value::Object(excluded);
+        }
+    }
     if let Some((_, verification)) = verification {
         info["scoreVerification"] = verification;
     }
@@ -863,13 +886,21 @@ async fn group_delay(
     cancel: honk_outbound::alive::ProbeCancellation,
     view: GroupDelayView,
 ) -> Response {
-    if !config.groups.iter().any(|group| group.name == name) {
+    let Some(group) = config.groups.iter().find(|group| group.name == name) else {
         let reason = match view {
             GroupDelayView::Selected => "proxy not found",
             GroupDelayView::Members => "group not found",
         };
         return error_response(StatusCode::NOT_FOUND, reason);
-    }
+    };
+    let check_spec = (group.policy != GroupPolicy::Selector)
+        .then(|| group.check_spec())
+        .flatten();
+    let default_check_method = if config.global.tcp_check_http_method.is_empty() {
+        "HEAD".to_owned()
+    } else {
+        config.global.tcp_check_http_method.clone()
+    };
     let members;
     let (group_manager, generation, leaves) = {
         let manager = s.group_manager.read();
@@ -888,18 +919,34 @@ async fn group_delay(
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "group has no members");
     }
     drop(config);
-    let results = urltest_group_with_feedback(
-        &leaves,
-        &generation,
-        &s.runtime_registry,
-        &s.proxy_registry,
-        &s.alive_set,
-        &query.url,
-        query.timeout(),
-        Arc::clone(&group_manager),
-        cancel.clone(),
-    )
-    .await;
+    let results = if let Some(spec) = check_spec.as_ref() {
+        urltest_group_with_spec(
+            &leaves,
+            &generation,
+            &s.runtime_registry,
+            &s.proxy_registry,
+            &s.alive_set,
+            spec,
+            &default_check_method,
+            query.timeout(),
+            Arc::clone(&group_manager),
+            cancel.clone(),
+        )
+        .await
+    } else {
+        urltest_group_with_feedback(
+            &leaves,
+            &generation,
+            &s.runtime_registry,
+            &s.proxy_registry,
+            &s.alive_set,
+            &query.url,
+            query.timeout(),
+            Arc::clone(&group_manager),
+            cancel.clone(),
+        )
+        .await
+    };
     if cancel.is_cancelled() {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "delay test was cancelled");
     }

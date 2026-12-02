@@ -26,7 +26,7 @@ pub(in crate::control) fn report_dial_failure_if_current(
     }
     alive_set.report_unavailable_traffic(node_id, domain, ipver);
     alive_set.record_dial_failure(node_id, domain, ipver);
-    alive_set.notify_check_tcp(node_id);
+    alive_set.notify_check_for_domain(node_id, domain);
 }
 
 pub(in crate::control) mod handoff;

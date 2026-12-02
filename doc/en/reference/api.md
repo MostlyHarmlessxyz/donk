@@ -52,7 +52,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/dns/query` | Live diagnostic query. |
 | GET | `/api/v1/dns/cache`, `/api/v1/dns/log` | Exact cache inspection and retained client outcomes. |
 | DELETE | `/api/v1/dns/cache/{entry_id}`, `/api/v1/dns/cache` | Invalidate one exact incarnation, or a name and optional types. |
-| POST | `/api/v1/dns/cache/flush` | Invalidate the DNS cache with acknowledged persistence fencing. |
+| POST | `/api/v1/dns/cache/flush` | Invalidate the DNS cache and domain-upstream bootstrap caches with acknowledged persistence fencing. |
 | POST | `/api/v1/routing/trace` | Generation-pinned simulation with `resolve: "none"`. |
 | GET | `/api/v1/rules` | Complete generation-scoped rule dictionary including fallback. |
 | GET | `/api/v1/dns/rules` | Running generation's DNS request and response rules, each list ending with its fallback. |
@@ -427,6 +427,8 @@ A page that cannot fit returns `503 snapshot_unavailable` with `Retry-After`. An
 The group list returns summary rows. A group's detail view carries `config_revision` but no `ETag`. `GET /groups/{groupId}/config` returns `{policy, config}` with that revision as a quoted `ETag`. Group IDs are random process-lifetime identities. A reload or reorder that keeps the name retains them. Removing and re-adding a group creates new IDs, and a restart requires rediscovery.
 
 Group IDs are not positional configuration UUIDs or name hashes.
+
+When the TCP/IPv4 selection is degraded, both views include `runtime.x-honk` with `effective_leaf` and `degraded_reason`. The effective leaf is `block` for `fallback_to_block` and null when there is no usable leaf (`selected_member_dead` or `no_healthy_candidate`). Clash `/proxies` exposes the same fields on its group document. A deliberate block selection is treated as policy.
 
 | Group view | Fields |
 | --- | --- |
@@ -916,14 +918,16 @@ For native HTTP, `cold` times the dial, target TLS when used, and one validated 
 | --- | --- |
 | Member associations per job | 64 |
 | Projected rows per job | 256 |
-| Concurrent measurements per job | 10 |
+| Concurrent measurements across on-demand probes | 16 |
 | Active jobs | 4 |
 | Queued jobs | 16 |
 | Jobs per target | 1 |
-| Preparation, queueing and measurement | One 30-second deadline |
-| Requests per minute, per resource | 30 for the sole principal and globally |
+| Preparation, queueing and measurement | One 12-minute deadline |
+| Requests per minute, per resource | 6,657 for the sole principal and globally |
 
-Final transport-owner cleanup remains joined after the deadline, so total operation time can exceed 30 seconds. Rate rejection returns `429 rate_limited`, and capacity rejection returns 503. Both include `Retry-After`.
+A physical proxy ingress admits up to four concurrent measurements. AnyTLS admits up to two of those and spaces their starts by at least 400 ms. The five-second Native attempt timeout starts after admission. Latency follows the measurement defined by its probe kind.
+
+Final transport-owner cleanup remains joined after the deadline, so total operation time can exceed 12 minutes. Rate rejection returns `429 rate_limited`, and capacity rejection returns 503. Both include `Retry-After`.
 
 Admission returns 202 with a `queued` operation at once, even while four jobs are active. A job that ends before measurement fails with `probe_cancelled`, `probe_deadline`, `unsupported_value` or `engine_unavailable`. `unsupported_value` means local resolution is refused, or the node cannot carry UDP to the probe port. Repeating an optional `Idempotency-Key` replays the retained probe admission.
 
@@ -1007,7 +1011,7 @@ Eviction is per shard and also bounded by cached answer bytes, so a shard can ev
 
 The common cache owner fences old foreground and refresh publications and queued persistent puts, then waits for persistence deletion acknowledgement. Old work cannot resurrect invalidated entries after success. Persistence errors propagate instead of reporting a successful flush.
 
-Routing and domain maps are not cleared.
+A full flush also marks domain-upstream bootstrap caches dirty (retaining stale fallback). Routing and domain maps are not cleared.
 
 `GET /dns/log` records each completed ordinary client DNS outcome once. It includes a known client socket and ingress, plus parseable refusals and errors. Native and Clash diagnostics and background refresh duplicates are excluded. `record_dns_log` defaults true and permits recording while its independent DNS-log demand is active, retaining at most 512 records and 8 MiB.
 
@@ -1566,7 +1570,7 @@ The table follows the router in `crates/honk-core/src/clash_api.rs`.
 | GET | `/logs` | Stream tracing events over WebSocket or chunked JSON lines from one shared 256-slot broadcast queue; `?level=` defaults to `info`. |
 | GET | `/dns/query` | Resolve `?name=` through honk DNS and return DoH-style JSON; `?type=` defaults to `A`. |
 | POST | `/cache/fakeip/flush` | Compatibility no-op returning 204; no FakeIP mappings are persisted to flush. |
-| POST | `/cache/dns/flush` | Flush the live DNS cache and its persisted DNS state. |
+| POST | `/cache/dns/flush` | Flush the live DNS cache, its persisted DNS state, and domain-upstream bootstrap caches. |
 | GET | `/providers/proxies` | Expose non-empty groups as Clash proxy providers. Each provider is a group, not a subscription; subscription state is under [Provider observations and refresh](#provider-observations-and-refresh). |
 | GET | `/providers/rules` | Return the current stub document `{"providers":[]}`. |
 | GET | `/ui`, `/ui/*` | Redirect `/ui` to `/ui/` and serve the configured external UI directory. |
@@ -1812,7 +1816,7 @@ All `dns` fields are process-lifetime `u64` event counters shared across active 
 
 | Field | Meaning |
 | --- | --- |
-| `socketAdmission.refused` | Endpoint network bootstrap refused because the whole DNS socket partition is smaller than the two credits it needs. |
+| `socketAdmission.refused` | Endpoint network bootstrap refused because the whole DNS socket partition is smaller than the credits it needs (one for single-family strategies, two for dual-stack strategies). |
 | `socketAdmission.timeouts` | Mandatory physical socket admission calls that return because their admission deadline expires. |
 | `proxyAdmission.timeouts` | Mandatory proxy stream or non-raw packet preparation admission calls that return because their admission deadline expires. |
 | `pressure.retiredUdpPools` | Idle UDP socket pools selected for pressure retirement, once per detached pool. |

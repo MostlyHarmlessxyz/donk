@@ -5,6 +5,64 @@ use crate::state::cache::{
     CacheDb, DELAY_SAMPLE_MAX_AGE_SECS, Live, Maintenance, Missing, TickOwners, maintenance_tick,
 };
 
+use honk_outbound::group::{SelectionNetwork, SelectorMigration};
+
+pub(super) fn install_selector_cache(
+    manager: &Arc<GroupManager>,
+    db: &Arc<CacheDb>,
+    migrations: Vec<SelectorMigration>,
+) {
+    for change in migrations {
+        let member = change.member.as_ref();
+        db.save_network_selector(
+            &change.group,
+            change.network,
+            member,
+            member.and_then(|member| manager.selector_member_node_name(member)),
+        );
+    }
+    // Publication owns the manager; its callback must not keep it alive.
+    let manager_ref = Arc::downgrade(manager);
+    let db = Arc::clone(db);
+    manager.set_persist_callback(Some(Arc::new(move |group, network, member| {
+        if let Some(manager) = manager_ref.upgrade() {
+            db.save_network_selector(
+                group,
+                network,
+                Some(member),
+                manager.selector_member_node_name(member),
+            );
+        }
+    })));
+}
+
+fn restore_cached_selector(
+    manager: &GroupManager,
+    db: &CacheDb,
+    group: &str,
+    network: SelectionNetwork,
+) {
+    let Some(Ok(record)) = db.load_selector_record(group, network) else {
+        return;
+    };
+    let member =
+        manager.restore_selector_member(group, &record.member, record.node_name.as_deref());
+    if let Some(member) = &member {
+        let Ok(update) = manager.publish_selector_choice(group, member, network.into()) else {
+            return;
+        };
+        update
+            .without_probe_wake()
+            .run_callbacks_without_interrupt();
+    }
+    let name = member
+        .as_ref()
+        .and_then(|member| manager.selector_member_node_name(member));
+    if member.as_ref() != Some(&record.member) || name != record.node_name.as_deref() {
+        db.save_network_selector(group, network, member.as_ref(), name);
+    }
+}
+
 /// The state db maintenance tick, every 60 s while the cache is open.
 #[derive(Default)]
 pub(super) struct StateTick {
@@ -93,8 +151,7 @@ impl ControlPlane {
             }
         };
 
-        // Restore persisted selector choices before wiring the persist
-        // callback so restoration does not rewrite the same values.
+        // Restore choices before installing callbacks for operator changes.
         {
             let groups = self.config.read().await.groups.clone();
             let group_manager = self.group_manager.read().clone();
@@ -106,27 +163,12 @@ impl ControlPlane {
                     honk_outbound::group::SelectionNetwork::Tcp,
                     honk_outbound::group::SelectionNetwork::Udp,
                 ] {
-                    if let Some(Ok(member)) = db.load_network_selector(&group.name, network)
-                        && let Ok(update) = group_manager.publish_selector_choice(
-                            &group.name,
-                            &member,
-                            network.into(),
-                        )
-                    {
-                        update
-                            .without_probe_wake()
-                            .run_callbacks_without_interrupt();
-                    }
+                    restore_cached_selector(&group_manager, &db, &group.name, network);
                 }
             }
         }
 
-        let db_cb = db.clone();
-        self.group_manager
-            .read()
-            .set_persist_callback(Some(Arc::new(move |group, network, member| {
-                db_cb.save_network_selector(group, network, member);
-            })));
+        install_selector_cache(&self.group_manager.read(), &db, Vec::new());
 
         // Delay-history persistence (sing-box URLTest history storage
         // parity): restore the last real delay sample per node so URLTest
@@ -524,4 +566,74 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn selector_startup_restores_named_snapshot_and_discards_ambiguous_choice() {
+    use honk_outbound::group::{SelectorMember, SelectorNetworks};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(CacheDb::in_dir(dir.path()));
+    let mut node = Node::from_share_link("socks5://127.0.0.1:1080#chosen").unwrap();
+    let first = Node::from_share_link("socks5://127.0.0.1:1081#first").unwrap();
+    let old_id = node.id;
+    let group = |chosen| Group {
+        name: "g".into(),
+        nodes: vec![first.id, chosen],
+        ..Default::default()
+    };
+    let initial = Arc::new(GroupManager::new(
+        &[group(old_id)],
+        &[first.clone(), node.clone()],
+    ));
+    install_selector_cache(&initial, &db, Vec::new());
+    initial
+        .set_selector_choice("g", "chosen", SelectorNetworks::Tcp)
+        .unwrap();
+    let snapshot = db
+        .load_selector_record("g", SelectionNetwork::Tcp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.node_name.as_deref(), Some("chosen"));
+    drop((initial, db));
+
+    node.id = uuid::Uuid::new_v4();
+    let db = CacheDb::in_dir(dir.path());
+    let group = group(node.id);
+    let nodes = [first, node.clone()];
+    let restarted = GroupManager::new(std::slice::from_ref(&group), &nodes);
+    restore_cached_selector(&restarted, &db, "g", SelectionNetwork::Tcp);
+    let expected = SelectorMember::Node(node.id);
+    assert_eq!(
+        restarted
+            .get_selector_choice("g", SelectionNetwork::Tcp)
+            .as_deref(),
+        Some("chosen")
+    );
+    assert_eq!(
+        db.load_network_selector("g", SelectionNetwork::Tcp)
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+
+    let mut duplicate = node.clone();
+    duplicate.id = uuid::Uuid::new_v4();
+    let mut group = group;
+    group.nodes.push(duplicate.id);
+    let ambiguous = GroupManager::new(&[group], &[nodes[0].clone(), node, duplicate]);
+    db.save_network_selector(
+        "g",
+        SelectionNetwork::Udp,
+        Some(&SelectorMember::Node(old_id)),
+        Some("chosen"),
+    );
+    restore_cached_selector(&ambiguous, &db, "g", SelectionNetwork::Udp);
+    assert_eq!(
+        ambiguous.get_selector_choice("g", SelectionNetwork::Udp),
+        None
+    );
+    assert!(
+        db.load_network_selector("g", SelectionNetwork::Udp)
+            .is_none()
+    );
 }

@@ -1114,7 +1114,7 @@ async fn stream_and_proxied_udp_reuse_cached_bootstrap_until_ttl_and_across_gene
 }
 
 #[tokio::test(start_paused = true)]
-async fn upstream_bootstrap_negative_backoff_and_capacity_exemption() {
+async fn upstream_bootstrap_cold_retry_stale_backoff_and_capacity_exemption() {
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (bootstrap_addr, bootstrap_packets, bootstrap_task) =
         spawn_counting_bootstrap_server(vec![[127, 0, 0, 1]], Arc::clone(&fail)).await;
@@ -1145,22 +1145,37 @@ async fn upstream_bootstrap_negative_backoff_and_capacity_exemption() {
     assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 2);
 
     fail.store(false, Ordering::SeqCst);
-    tokio::time::advance(Duration::from_millis(100)).await;
-    assert!(
-        pool.query("backoff-tcp", &mock_dns_query(0x4002))
-            .await
-            .is_err(),
-        "negative bootstrap backoff must suppress immediate retry"
-    );
-    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 2);
-
-    tokio::time::advance(Duration::from_secs(1)).await;
     let recovered = pool
+        .query("backoff-tcp", &mock_dns_query(0x4002))
+        .await
+        .expect("a cold failure must not hide an immediately recovered resolver");
+    assert_eq!(recovered, mock_dns_response(0x4002));
+    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 4);
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    fail.store(true, Ordering::SeqCst);
+    let stale = pool
         .query("backoff-tcp", &mock_dns_query(0x4003))
         .await
-        .expect("bootstrap recovers after negative backoff expires");
-    assert_eq!(recovered, mock_dns_response(0x4003));
-    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 4);
+        .unwrap();
+    assert_eq!(stale, mock_dns_response(0x4003));
+    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 6);
+
+    fail.store(false, Ordering::SeqCst);
+    let cooldown = pool
+        .query("backoff-tcp", &mock_dns_query(0x4006))
+        .await
+        .unwrap();
+    assert_eq!(cooldown, mock_dns_response(0x4006));
+    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 6);
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let refreshed = pool
+        .query("backoff-tcp", &mock_dns_query(0x4007))
+        .await
+        .unwrap();
+    assert_eq!(refreshed, mock_dns_response(0x4007));
+    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 8);
 
     let budget = crate::dns::transport::DnsSocketBudget::new(2);
     let held = budget
@@ -1188,15 +1203,15 @@ async fn upstream_bootstrap_negative_backoff_and_capacity_exemption() {
         honk_outbound::proxy::packet_rejection(&error),
         Some(honk_outbound::proxy::PacketRejection::Capacity)
     );
-    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 4);
+    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 8);
 
     drop(held);
     let immediate = constrained
         .query("backoff-tcp", &mock_dns_query(0x4005))
         .await
-        .expect("capacity refusal must not leave a negative bootstrap backoff");
+        .expect("capacity refusal must permit an immediate bootstrap after credits return");
     assert_eq!(immediate, mock_dns_response(0x4005));
-    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 6);
+    assert_eq!(bootstrap_packets.load(Ordering::SeqCst), 10);
 
     pool.close().await;
     constrained.close().await;

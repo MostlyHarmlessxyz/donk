@@ -3,10 +3,12 @@ use super::*;
 impl CapturedConfig {
     /// Drops the captured asset bytes that [`Self::with_geo`] replaces, so a
     /// geodata update does not hold the loaded files beside the downloads.
+    #[cfg(feature = "native-api")]
     pub(crate) fn release_geo(&mut self) {
         self.geo = GeoSourceSet::load(&GeoRequirements::default());
     }
 
+    #[cfg(feature = "native-api")]
     pub(crate) fn with_geo(mut self, geo: GeoSourceSet) -> Result<Self, DetailedConfigError> {
         let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
             .union(&DnsRouter::geo_requirements(&self.config.dns));
@@ -90,6 +92,7 @@ impl CapturedConfig {
     }
 }
 
+#[cfg(feature = "native-api")]
 impl ValidatedConfig {
     pub(crate) fn recapture_dependencies(
         &self,

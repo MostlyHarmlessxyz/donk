@@ -39,17 +39,24 @@ use uuid::Uuid;
 type ScoreFeedbackFactory =
     Arc<dyn Fn(Uuid, ScoreSelectionContext) -> Option<ScoreFeedback> + Send + Sync>;
 
-/// Per-(node, check_url) probe state for URLTest groups with a custom
-/// `check_url` (sing-box urltest `url` option). Deliberately simpler than
-/// [`PerProtocolState`]: TCP-only, no traffic counters, no permanent stop
-/// (deep backoff keeps probing on the max-cooldown cadence, same as the
-/// global probe path).
+/// Reason a member is currently excluded by a group's custom HTTP check assertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlExclusion {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// Per-(node, check_spec) probe state for groups with a custom `check_url`
+/// (and optional HTTP method / response assertions). Deliberately simpler than
+/// [`PerProtocolState`]: no traffic counters, no permanent stop (deep backoff
+/// keeps probing on the max-cooldown cadence, same as the global probe path).
 #[derive(Debug, Clone)]
 struct UrlProbeState {
     alive: bool,
     consecutive_failures: u32,
     consecutive_successes: u32,
     cooldown_until: Instant,
+    exclusion: Option<UrlExclusion>,
 }
 
 impl UrlProbeState {
@@ -59,6 +66,7 @@ impl UrlProbeState {
             consecutive_failures: 0,
             consecutive_successes: 0,
             cooldown_until: Instant::now(),
+            exclusion: None,
         }
     }
 }
@@ -113,13 +121,14 @@ pub fn alive_index(domain: ProbeDomain, ipver: IpVersion) -> usize {
 }
 
 /// Result of one HTTP health probe. Only a complete warm exchange is healthy
-/// and contributes latency; setup and target-exchange failures stay distinct
-/// for diagnostics.
+/// and contributes latency; setup, exchange, and policy assertion failures stay
+/// distinct for diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpProbeResult {
     WarmSuccess(Duration),
     SetupFailure(String),
     ExchangeFailure(String),
+    AssertionFailure { code: &'static str, detail: String },
     LocalRefusal(crate::proxy::PacketRejection),
     Cancelled,
 }
@@ -158,6 +167,19 @@ pub trait HttpProber: Send + Sync {
         timeout: Duration,
         cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>>;
+
+    /// Probe with a full per-group check specification (method + response assertions).
+    /// Implementations that do not override this fall back to plain URL probing.
+    fn probe_http_spec(
+        &self,
+        node_id: Uuid,
+        addr: SocketAddr,
+        spec: &honk_config::check::GroupCheckSpec,
+        timeout: Duration,
+        cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        self.probe_http(node_id, addr, &spec.url, timeout, cancel)
+    }
 }
 
 /// Type-erased HTTP prober stored in `AliveDialerSet`.
@@ -438,6 +460,26 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct EmergencyWork(u8);
+
+impl EmergencyWork {
+    const TCP: Self = Self(1);
+    const DNS_UDP: Self = Self(2);
+    const DATA_UDP: Self = Self(4);
+    const CUSTOM_URLS: Self = Self(8);
+
+    fn contains(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+struct PendingEmergency {
+    owner: Arc<()>,
+    work: EmergencyWork,
+    running: bool,
+}
+
 pub struct AliveDialerSet {
     /// Uses parking_lot RwLock/Mutex for synchronous, uncontended access on the
     /// async runtime (parking_lot blocks OS threads without runtime awareness).
@@ -460,14 +502,11 @@ pub struct AliveDialerSet {
     routed_udp_connectivity_callback: RwLock<Option<Arc<RoutedUdpConnectivityCallback>>>,
     base_cooldown: Duration,
     max_cooldown: Duration,
-    /// Bounded node-deduplicated emergency probe queue. A pending node owns
-    /// at most one entry, so traffic failure storms cannot grow memory. The
-    /// value records whether custom `check_url` probing should also run after
-    /// the global TCP probe (coalesced via `|=` when a failure trigger arrives
-    /// alongside a node-only wake).
+    /// One reservation per queued or running node. New domains arriving
+    /// during a probe are collected for a subsequent dispatch.
     trigger_tx: tokio::sync::mpsc::Sender<Uuid>,
     trigger_rx: Mutex<Option<tokio::sync::mpsc::Receiver<Uuid>>>,
-    trigger_pending: Mutex<HashMap<Uuid, bool>>,
+    trigger_pending: Mutex<HashMap<Uuid, PendingEmergency>>,
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
     health_changed: tokio::sync::Notify,
@@ -480,6 +519,7 @@ pub struct AliveDialerSet {
     /// Last emergency probe timestamps per node for cooldown (Go: lastNotifyUdp/lastNotifyTcp).
     last_emergency_tcp: Mutex<HashMap<Uuid, Instant>>,
     last_emergency_udp: Mutex<HashMap<Uuid, Instant>>,
+    last_emergency_data_udp: Mutex<HashMap<Uuid, Instant>>,
     /// HTTP health prober and URL from config (Go: TcpCheckOption).
     /// When set, probes use HTTP(S) through the proxy instead of raw TCP.
     http_prober: RwLock<Option<HttpProberRef>>,
@@ -527,21 +567,22 @@ pub struct AliveDialerSet {
     /// (resolved on the health loop, off caller locks such as `SharedGroupManager`).
     pending_url_group_wakes: Mutex<HashSet<String>>,
     url_group_wake_notify: tokio::sync::Notify,
-    /// Group → custom check URL for per-group health check targets
-    /// (sing-box urltest `url` option). Members are resolved dynamically
-    /// each probe cycle through `url_member_resolver` — sub-group picks
-    /// change over time, a static list would go stale.
-    group_check_urls: RwLock<HashMap<String, String>>,
+    /// Group → custom check specification (URL, optional method and response
+    /// assertions). Members are resolved dynamically each probe cycle through
+    /// `url_member_resolver` — sub-group picks change over time, a static list
+    /// would go stale.
+    group_check_urls: RwLock<HashMap<String, honk_config::check::GroupCheckSpec>>,
     /// Resolves a group's member tags to `(tag, current leaf node)` pairs
     /// for custom-URL probing (installed by honk-core via the group
     /// manager; direct members map to themselves).
     url_member_resolver: RwLock<Option<UrlMemberResolver>>,
-    /// (member tag, check_url) → probe state (TCP-only, see [`UrlProbeState`]).
+    /// (member tag, check_spec) → probe state (see [`UrlProbeState`]).
     /// Keyed by member TAG, not NodeId: a member may be a nested sub-group,
     /// which has no node identity (sing-box RealTag semantics).
-    url_states: RwLock<HashMap<(String, String), UrlProbeState>>,
-    /// (member tag, check_url) → latency collection for selection ranking.
-    url_collections: RwLock<HashMap<(String, String), Arc<DialerCollection>>>,
+    url_states: RwLock<HashMap<(String, honk_config::check::GroupCheckSpec), UrlProbeState>>,
+    /// (member tag, check_spec) → latency collection for selection ranking.
+    url_collections:
+        RwLock<HashMap<(String, honk_config::check::GroupCheckSpec), Arc<DialerCollection>>>,
     /// check_url → cached resolved IPs (same caching as `check_url_ips`).
     url_check_ips: RwLock<HashMap<String, Vec<SocketAddr>>>,
 }
@@ -598,6 +639,7 @@ impl AliveDialerSet {
             so_mark: None,
             last_emergency_tcp: Mutex::new(HashMap::new()),
             last_emergency_udp: Mutex::new(HashMap::new()),
+            last_emergency_data_udp: Mutex::new(HashMap::new()),
             http_prober: RwLock::new(None),
             check_url: RwLock::new(String::new()),
             direct_check_addr: RwLock::new(DEFAULT_DIRECT_CHECK_ADDR.to_string()),
@@ -1029,6 +1071,7 @@ impl AliveDialerSet {
         }
         self.last_emergency_tcp.lock().remove(&node_id);
         self.last_emergency_udp.lock().remove(&node_id);
+        self.last_emergency_data_udp.lock().remove(&node_id);
         self.trigger_pending.lock().remove(&node_id);
     }
 
@@ -1053,14 +1096,14 @@ impl AliveDialerSet {
                 }
             }
         }
-        let mut dead_urls = HashSet::new();
+        let mut dead_specs = HashSet::new();
         {
             let mut url_states = self.url_states.write();
-            for ((_, url), state) in url_states.iter_mut() {
+            for ((_, spec), state) in url_states.iter_mut() {
                 state.cooldown_until = now;
                 if !state.alive {
                     state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
-                    dead_urls.insert(url.clone());
+                    dead_specs.insert(spec.clone());
                 }
             }
         }
@@ -1071,10 +1114,10 @@ impl AliveDialerSet {
                 self.trigger_probe_node_only(node_id);
             }
         }
-        for (group, url) in self.group_check_urls() {
-            if !self.is_group_idle(&group)
+        for (group, spec) in self.group_check_specs() {
+            if !self.is_custom_url_group_idle(&group, &spec)
                 || !self.pinned_url_members_for(&group).is_empty()
-                || dead_urls.contains(&url)
+                || dead_specs.contains(&spec)
             {
                 self.enqueue_url_group_wake(&group);
             }
@@ -1099,39 +1142,65 @@ impl AliveDialerSet {
     }
 
     pub fn trigger_probe(&self, node_id: Uuid) {
-        self.enqueue_trigger_probe(node_id, true);
+        self.enqueue_trigger_probe(
+            node_id,
+            EmergencyWork(EmergencyWork::TCP.0 | EmergencyWork::CUSTOM_URLS.0),
+        );
     }
 
     pub(super) fn trigger_probe_node_only(&self, node_id: Uuid) {
-        self.enqueue_trigger_probe(node_id, false);
+        self.enqueue_trigger_probe(node_id, EmergencyWork::TCP);
     }
 
-    fn enqueue_trigger_probe(&self, node_id: Uuid, probe_custom_urls: bool) {
+    fn enqueue_trigger_probe(&self, node_id: Uuid, work: EmergencyWork) {
         let _control = self.health_control.lock();
         if *self.health_mode.borrow() != runner::HealthMode::Running {
             return;
         }
         let mut pending = self.trigger_pending.lock();
         if let Some(existing) = pending.get_mut(&node_id) {
-            *existing |= probe_custom_urls;
-            return;
+            existing.work.0 |= work.0;
+        } else if self.trigger_tx.try_send(node_id).is_ok() {
+            pending.insert(
+                node_id,
+                PendingEmergency {
+                    owner: Arc::new(()),
+                    work,
+                    running: false,
+                },
+            );
         }
-        pending.insert(node_id, probe_custom_urls);
-        if self.trigger_tx.try_send(node_id).is_err() {
-            // Queue saturation drops this request (a later traffic failure or
-            // periodic sweep retries it), and releases its dedup reservation.
+    }
+
+    fn take_emergency_work(&self, node_id: Uuid) -> Option<(Arc<()>, EmergencyWork)> {
+        let mut pending = self.trigger_pending.lock();
+        let entry = pending.get_mut(&node_id)?;
+        if entry.running {
+            return None;
+        }
+        entry.running = true;
+        Some((Arc::clone(&entry.owner), std::mem::take(&mut entry.work)))
+    }
+
+    fn complete_emergency_work(&self, node_id: Uuid, owner: &Arc<()>) {
+        let mut pending = self.trigger_pending.lock();
+        let Some(entry) = pending
+            .get_mut(&node_id)
+            .filter(|entry| Arc::ptr_eq(&entry.owner, owner))
+        else {
+            return;
+        };
+        if entry.work.0 != 0
+            && *self.health_mode.borrow() == runner::HealthMode::Running
+            && self.trigger_tx.try_send(node_id).is_ok()
+        {
+            entry.running = false;
+        } else {
             pending.remove(&node_id);
         }
     }
 
-    pub(super) fn take_trigger_custom_urls(&self, node_id: Uuid) -> bool {
-        self.trigger_pending
-            .lock()
-            .get_mut(&node_id)
-            .map(|flag| std::mem::replace(flag, false))
-            .unwrap_or(false)
-    }
-
+    #[cfg(test)]
     pub(crate) fn finish_trigger_probe(&self, node_id: Uuid) {
         self.trigger_pending.lock().remove(&node_id);
     }
@@ -1152,7 +1221,7 @@ impl AliveDialerSet {
     /// Extract the comma-separated literal fallback IPs from a dae-format
     /// check URL (`http://host,ip4,ip6`) as socket addresses on the URL's
     /// port. Go: the non-URL entries of `TcpCheckOptionRaw.Raw`.
-    fn parse_check_literals(check_url: &str, port: u16) -> Vec<SocketAddr> {
+    pub(crate) fn parse_check_literals(check_url: &str, port: u16) -> Vec<SocketAddr> {
         check_url
             .split(',')
             .skip(1)
@@ -1218,8 +1287,13 @@ mod trigger_tests {
         }
         set.trigger_probe(same);
         assert_eq!(receiver.try_recv(), Ok(same));
-        assert!(set.take_trigger_custom_urls(same));
-        assert!(!set.take_trigger_custom_urls(same));
+        assert!(
+            set.take_emergency_work(same)
+                .unwrap()
+                .1
+                .contains(EmergencyWork::CUSTOM_URLS)
+        );
+        assert!(set.take_emergency_work(same).is_none());
         set.finish_trigger_probe(same);
 
         // A failure trigger coalesces custom-URL probing onto a queued node-only wake.
@@ -1227,8 +1301,30 @@ mod trigger_tests {
         assert_eq!(receiver.try_recv(), Ok(same));
         set.trigger_probe(same);
         assert!(receiver.try_recv().is_err());
-        assert!(set.take_trigger_custom_urls(same));
+        assert!(
+            set.take_emergency_work(same)
+                .unwrap()
+                .1
+                .contains(EmergencyWork::CUSTOM_URLS)
+        );
         set.finish_trigger_probe(same);
+    }
+    #[test]
+    fn emergency_trigger_preserves_a_domain_requested_during_another_probe() {
+        let set = AliveDialerSet::new();
+        let node = Uuid::from_u128(7);
+        let mut receiver = set.take_trigger_rx().unwrap();
+        set.trigger_probe_node_only(node);
+        assert_eq!(receiver.try_recv(), Ok(node));
+        let (owner, tcp) = set.take_emergency_work(node).unwrap();
+        assert!(tcp.contains(EmergencyWork::TCP));
+        set.notify_check_dns_udp(node);
+        assert!(receiver.try_recv().is_err());
+        set.complete_emergency_work(node, &owner);
+        assert_eq!(receiver.try_recv(), Ok(node));
+        let (_, udp) = set.take_emergency_work(node).unwrap();
+        assert!(udp.contains(EmergencyWork::DNS_UDP));
+        assert!(!udp.contains(EmergencyWork::TCP));
     }
 }
 

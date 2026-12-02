@@ -148,7 +148,7 @@ endpoint keeps its own decision token, generation, terminal transition, and
 five-tuple retirement fence.
 
 Common source admission and joined shutdown remain enabled without `rprx`;
-only the VLESS alternatives are feature-gated. Hy2/TUIC preserve the real reply
+only the VLESS and VMess alternatives are feature-gated. Hy2/TUIC preserve the real reply
 peer through bounded reassembly. Their QUIC send guard starts after source-gate
 admission and stays with the driver until the final I/O outcome is classified.
 
@@ -180,7 +180,7 @@ remaining budget determines UDP endpoint count. At the cap the fixed partition i
 | Accepted TCP flows | 16,384 | 6 each = 98,304 |
 | Retained TCP pool | 2048 | 1 each = 2048 |
 | Transient outbound dials | 1024 | 1 each = 1024 |
-| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 2 (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
+| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 1 (single-family) or 2 (dual-stack) (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
 | VLESS physical carriers | 8192 | 1 each = 8192 |
 | UDP endpoints | 32,768 | 10 each = 327,680 |
 | **Total** |  | **437,760** |

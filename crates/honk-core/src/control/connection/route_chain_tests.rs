@@ -1066,10 +1066,10 @@ async fn an_empty_group_probes_its_registered_exit() {
         .alive_set
         .register_node(exit.id, exit.name.clone(), Some(exit.address.clone()));
 
-    handle.probe_unavailable_group("proxy");
+    handle.probe_unavailable_group("proxy", ProbeDomain::Tcp);
     assert!(probed().contains(&exit.id));
 
     handle.alive_set.remove_node(exit.id);
-    handle.probe_unavailable_group("proxy");
+    handle.probe_unavailable_group("proxy", ProbeDomain::Tcp);
     assert!(probed().is_empty());
 }

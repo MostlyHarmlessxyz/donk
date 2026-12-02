@@ -34,6 +34,8 @@ pub mod native_api;
 pub(crate) mod netlink;
 #[cfg_attr(not(feature = "native-api"), path = "observe/inert.rs")]
 pub(crate) mod observe;
+#[path = "native_api/offline.rs"]
+pub(crate) mod offline;
 pub mod pool;
 pub mod relay;
 pub mod routing;
@@ -139,6 +141,10 @@ pub(crate) mod test_support {
         let via = Node::chain_from_nodes("via", &[&front, &land]).unwrap();
         [via, front, land]
     }
+
+    /// Minimal RFC 9849 (`0xfe0d`) ECHConfigList accepted by both `honk-config` and BoringSSL.
+    pub(crate) const VALID_ECH_CONFIG_B64: &str =
+        "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
 }
 
 pub use honk_outbound::alive as outbound;
@@ -155,7 +161,8 @@ pub const TARGET: &str = env!("HONK_TARGET");
 use clap::Parser;
 use honk_config::Config;
 use honk_config::diagnostic::{
-    DetailedDiagnostic, DiagnosticSources, SettingPath, finish_attempt, report_detailed_diagnostics,
+    DetailedDiagnostic, DiagnosticSources, SettingPath, Severity, finish_attempt,
+    report_detailed_diagnostics,
 };
 use honk_config::error::{DetailedConfigError, ErrorCategory};
 use logging::{
@@ -259,6 +266,12 @@ pub enum ClashCommand {
     },
     /// Ask the running instance to reload its configured file
     Reload,
+    /// Validate a dae configuration file offline
+    Validate {
+        /// Path to the configuration file
+        #[arg(short, long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
     /// Read the configuration db
     Config {
         #[command(subcommand)]
@@ -298,7 +311,7 @@ pub enum ConfigCommand {
     .action(clap::ArgAction::Version)
     .help("Print version")))]
 pub struct Cli {
-    /// Subcommand (reload, mode, proxy, delay)
+    /// Subcommand
     #[command(subcommand)]
     pub command: Option<ClashCommand>,
 
@@ -367,6 +380,24 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
     };
 
     match cmd {
+        ClashCommand::Validate { config } => {
+            anyhow::ensure!(
+                cli.store == ConfigStore::File,
+                "validate checks the -c file"
+            );
+            let mut diagnostics = Vec::new();
+            let path = config.as_deref().unwrap_or(&cli.config);
+            let result = offline::validate_file(path, &mut diagnostics);
+            report_startup_failure(&diagnostics);
+            result?;
+            anyhow::ensure!(
+                !diagnostics
+                    .iter()
+                    .any(|row| row.severity == Severity::Error),
+                "configuration is invalid"
+            );
+            println!("Configuration is valid");
+        }
         #[cfg(feature = "native-api")]
         ClashCommand::Config {
             action:

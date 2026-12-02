@@ -3371,7 +3371,12 @@ async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
             set.record_url_probe_failure(tag, url);
         }
         let mut states = set.url_states.write();
-        let entry = states.get_mut(&(tag.to_owned(), url.to_owned())).unwrap();
+        let entry = states
+            .get_mut(&(
+                tag.to_owned(),
+                honk_config::check::GroupCheckSpec::plain(url),
+            ))
+            .unwrap();
         entry.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
         entry.cooldown_until = Instant::now();
     };
@@ -3457,7 +3462,10 @@ fn test_notify_network_change_skips_healthy_idle_nodes_and_resets_url_backoff() 
     set.record_url_probe_failure("tag", "http://127.0.0.1/custom");
     set.url_states
         .write()
-        .get_mut(&("tag".into(), "http://127.0.0.1/custom".into()))
+        .get_mut(&(
+            "tag".into(),
+            honk_config::check::GroupCheckSpec::plain("http://127.0.0.1/custom"),
+        ))
         .unwrap()
         .cooldown_until = future;
     assert!(!set.should_probe(idle_members[0], ProbeDomain::Tcp, IpVersion::V4));
@@ -3570,7 +3578,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
     set.record_url_probe_failure("sub", url);
     set.url_states
         .write()
-        .get_mut(&("sub".into(), url.into()))
+        .get_mut(&("sub".into(), honk_config::check::GroupCheckSpec::plain(url)))
         .unwrap()
         .cooldown_until = Instant::now() + Duration::from_secs(300);
     assert!(!set.should_probe_url("sub", url));
@@ -3867,7 +3875,12 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
             set.record_url_probe_failure(tag, url);
         }
         let mut states = set.url_states.write();
-        let entry = states.get_mut(&(tag.to_owned(), url.to_owned())).unwrap();
+        let entry = states
+            .get_mut(&(
+                tag.to_owned(),
+                honk_config::check::GroupCheckSpec::plain(url),
+            ))
+            .unwrap();
         entry.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
         entry.cooldown_until = Instant::now() + Duration::from_secs(300);
     };
@@ -4076,4 +4089,423 @@ async fn test_idle_activity_slot_fast_path_coarse_clock_and_generation_invalidat
     let slot_zero = set.mark_group_active_slot("g").expect("zero slot");
     assert!(set.try_touch_activity_slot(&slot_zero));
     assert!(set.is_group_idle("g"));
+}
+
+#[tokio::test]
+async fn test_assertion_failure_excludes_immediately_isolated_and_recovers_with_hysteresis() {
+    use honk_config::check::GroupCheckSpec;
+
+    struct ScriptedProber {
+        outcomes: parking_lot::Mutex<std::collections::VecDeque<HttpProbeResult>>,
+    }
+    impl HttpProber for ScriptedProber {
+        fn probe_http(
+            &self,
+            _node_id: Uuid,
+            _addr: SocketAddr,
+            _url: &str,
+            _timeout: Duration,
+            _cancel: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            Box::pin(async { HttpProbeResult::WarmSuccess(Duration::from_millis(10)).into() })
+        }
+        fn probe_http_spec(
+            &self,
+            _node_id: Uuid,
+            _addr: SocketAddr,
+            _spec: &GroupCheckSpec,
+            _timeout: Duration,
+            _cancel: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            let next = self
+                .outcomes
+                .lock()
+                .pop_front()
+                .unwrap_or(HttpProbeResult::WarmSuccess(Duration::from_millis(15)));
+            Box::pin(async move { next.into() })
+        }
+    }
+
+    let set = Arc::new(AliveDialerSet::new());
+    let node = id(42);
+    set.register_node(node, "us-13".into(), Some("198.51.100.13:443".into()));
+    let url = "https://www.google.com/,142.250.197.100";
+    let guarded_spec = GroupCheckSpec {
+        url: url.into(),
+        http_method: Some("GET".into()),
+        expect_status: Some("200".into()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+    let plain_spec = GroupCheckSpec::plain(url);
+    let prober = Arc::new(ScriptedProber {
+        outcomes: parking_lot::Mutex::new(std::collections::VecDeque::from([
+            HttpProbeResult::AssertionFailure {
+                code: "location_rejected",
+                detail: "HTTP 302 Location matched 'pref=hkredirect'".into(),
+            },
+            HttpProbeResult::WarmSuccess(Duration::from_millis(20)),
+            HttpProbeResult::WarmSuccess(Duration::from_millis(22)),
+        ])),
+    });
+    set.set_http_probe(prober, "http://127.0.0.1:1/".into(), "HEAD".into())
+        .await;
+    set.sync_group_check_specs(&[
+        ("google".into(), guarded_spec.clone()),
+        ("plain".into(), plain_spec.clone()),
+    ]);
+
+    // 1st assertion failure immediately excludes the node for guarded_spec only.
+    assert!(
+        !set.probe_node_with_spec(
+            "google",
+            "us-13",
+            node,
+            &guarded_spec,
+            Duration::from_secs(1),
+            None,
+        )
+        .await
+    );
+    assert!(!set.is_alive_for_spec("us-13", &guarded_spec));
+    assert!(set.is_assertion_excluded_for_spec("us-13", &guarded_spec));
+    assert_eq!(
+        set.url_exclusion_for_spec("us-13", &guarded_spec)
+            .map(|e| e.code),
+        Some("location_rejected")
+    );
+    // Global health and plain_spec group sharing the exact same URL are untouched.
+    assert!(set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4));
+    assert!(set.is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(set.is_alive_for_spec("us-13", &plain_spec));
+
+    // Recovery requires RECOVERY_SUCCESSES_NEEDED (2) consecutive clean probes.
+    assert!(
+        set.probe_node_with_spec(
+            "google",
+            "us-13",
+            node,
+            &guarded_spec,
+            Duration::from_secs(1),
+            None,
+        )
+        .await
+    );
+    assert!(!set.is_alive_for_spec("us-13", &guarded_spec));
+    assert!(
+        set.probe_node_with_spec(
+            "google",
+            "us-13",
+            node,
+            &guarded_spec,
+            Duration::from_secs(1),
+            None,
+        )
+        .await
+    );
+    assert!(set.is_alive_for_spec("us-13", &guarded_spec));
+    assert!(!set.is_assertion_excluded_for_spec("us-13", &guarded_spec));
+    assert_eq!(set.url_exclusion_for_spec("us-13", &guarded_spec), None);
+
+    // Changing the assertion on reload prunes old spec state while keeping URL IP cache.
+    let updated_spec = GroupCheckSpec {
+        expect_status: Some("200,204".into()),
+        ..guarded_spec.clone()
+    };
+    set.sync_group_check_specs(&[("google".into(), updated_spec.clone())]);
+    assert!(set.url_check_ips.read().contains_key(url));
+    assert!(
+        !set.url_states
+            .read()
+            .contains_key(&("us-13".into(), guarded_spec))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn eager_assertion_group_probes_at_startup_reload_recovery_and_network_change_while_idle() {
+    use honk_config::check::GroupCheckSpec;
+
+    struct RoutingProber {
+        poisoned: Uuid,
+        still_poisoned: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<(Uuid, String, bool)>>>,
+    }
+
+    impl HttpProber for RoutingProber {
+        fn probe_http(
+            &self,
+            node_id: Uuid,
+            _: SocketAddr,
+            url: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.calls.lock().push((node_id, url.to_owned(), false));
+            Box::pin(async { HttpProbeResult::WarmSuccess(Duration::from_millis(10)).into() })
+        }
+
+        fn probe_http_spec(
+            &self,
+            node_id: Uuid,
+            _: SocketAddr,
+            spec: &GroupCheckSpec,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.calls
+                .lock()
+                .push((node_id, spec.url.clone(), spec.has_assertions()));
+            let result = if spec.has_assertions()
+                && node_id == self.poisoned
+                && self.still_poisoned.load(Ordering::Acquire)
+            {
+                HttpProbeResult::AssertionFailure {
+                    code: "location_rejected",
+                    detail: "HTTP 302 Location matched 'pref=hkredirect'".into(),
+                }
+            } else {
+                HttpProbeResult::WarmSuccess(Duration::from_millis(12))
+            };
+            Box::pin(async move { result.into() })
+        }
+    }
+
+    let set = Arc::new(AliveDialerSet::new());
+    let poisoned = id(101);
+    let clean = id(102);
+    let added_later = id(103);
+    let plain_node = id(104);
+    for (nid, name) in [
+        (poisoned, "us-poison"),
+        (clean, "us-clean"),
+        (added_later, "us-new"),
+        (plain_node, "plain-only"),
+    ] {
+        set.register_node(nid, name.into(), Some("198.51.100.1:443".into()));
+    }
+    let google_url = "http://127.0.0.1:80/google";
+    let plain_url = "http://127.0.0.1:80/plain";
+    let guarded_spec = GroupCheckSpec {
+        url: google_url.into(),
+        http_method: Some("GET".into()),
+        expect_status: Some("200".into()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+    let plain_spec = GroupCheckSpec::plain(plain_url);
+
+    // Both groups start completely idle (guarded even has idle_timeout: 0).
+    set.sync_idle_groups(&[
+        idle_reg(
+            "google",
+            vec![poisoned, clean],
+            Some(Duration::ZERO),
+            IdleGroupKind::Automatic,
+        ),
+        idle_reg(
+            "plain",
+            vec![plain_node],
+            Some(Duration::from_secs(3600)),
+            IdleGroupKind::Automatic,
+        ),
+    ]);
+    set.sync_group_check_specs(&[
+        ("google".into(), guarded_spec.clone()),
+        ("plain".into(), plain_spec.clone()),
+    ]);
+
+    let members_state = Arc::new(Mutex::new(vec![
+        ("us-poison", poisoned),
+        ("us-clean", clean),
+    ]));
+    let members_bg = Arc::clone(&members_state);
+    set.set_url_member_resolver(Some(Arc::new(move |group| match group {
+        "google" => members_bg
+            .lock()
+            .iter()
+            .map(|(tag, leaf)| UrlProbeMember {
+                tag: (*tag).into(),
+                leaf: *leaf,
+                native: None,
+            })
+            .collect(),
+        "plain" => vec![UrlProbeMember {
+            tag: "plain-only".into(),
+            leaf: plain_node,
+            native: None,
+        }],
+        _ => Vec::new(),
+    })));
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let still_poisoned = Arc::new(AtomicBool::new(true));
+    set.set_http_probe(
+        Arc::new(RoutingProber {
+            poisoned,
+            still_poisoned: Arc::clone(&still_poisoned),
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1:1/global".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    // Startup: health loop eagerly probes the idle assertion group immediately
+    // (before the 3600s periodic interval) while keeping the plain idle group silent.
+    let loop_task = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        4,
+    );
+    for _ in 0..20 {
+        if set.is_assertion_excluded_for_spec("us-poison", &guarded_spec)
+            && set.has_spec_state("us-clean", &guarded_spec)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(set.is_group_idle("google"));
+    assert!(set.is_assertion_excluded_for_spec("us-poison", &guarded_spec));
+    assert!(set.is_alive_for_spec("us-clean", &guarded_spec));
+    assert!(
+        !calls.lock().iter().any(|(_, u, _)| u == plain_url),
+        "idle plain check_url group must remain suspended"
+    );
+
+    // Inspect the wake queue before yielding to the independent periodic timer.
+    assert!(set.pending_url_group_wakes.lock().is_empty());
+    set.wake_unprobed_assertion_groups();
+    assert!(
+        set.pending_url_group_wakes.lock().is_empty(),
+        "an assertion group with complete state needs no eager wake"
+    );
+
+    // Reload/refresh adding a new unprobed member wakes the idle assertion group immediately.
+    members_state.lock().push(("us-new", added_later));
+    set.wake_unprobed_assertion_groups();
+    for _ in 0..20 {
+        if set.has_spec_state("us-new", &guarded_spec) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(set.has_spec_state("us-new", &guarded_spec));
+    assert!(set.is_alive_for_spec("us-new", &guarded_spec));
+
+    // Periodic cycle probes the idle assertion group while skipping the idle plain group.
+    calls.lock().clear();
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+        .await;
+    assert!(
+        calls
+            .lock()
+            .iter()
+            .any(|(nid, _, asserted)| *nid == clean && *asserted),
+        "periodic cycle must probe idle assertion group"
+    );
+    assert!(
+        !calls.lock().iter().any(|(_, u, _)| u == plain_url),
+        "periodic cycle must still skip idle plain check_url group"
+    );
+
+    // Recovery cycle probes the excluded member of the idle assertion group once backoff clears.
+    still_poisoned.store(false, Ordering::Release);
+    for expected_alive in [false, true] {
+        set.url_states
+            .write()
+            .get_mut(&("us-poison".into(), guarded_spec.clone()))
+            .unwrap()
+            .cooldown_until = Instant::now();
+        set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+            .await;
+        assert_eq!(
+            set.is_alive_for_spec("us-poison", &guarded_spec),
+            expected_alive
+        );
+    }
+
+    // Network change wakes an idle assertion group even when all members are currently alive.
+    calls.lock().clear();
+    set.notify_network_change();
+    for _ in 0..20 {
+        if calls
+            .lock()
+            .iter()
+            .any(|(nid, _, asserted)| *nid == clean && *asserted)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        calls
+            .lock()
+            .iter()
+            .any(|(nid, _, asserted)| *nid == clean && *asserted),
+        "network change must wake idle assertion group even with all members alive"
+    );
+    assert!(!calls.lock().iter().any(|(_, u, _)| u == plain_url));
+
+    set.shutdown_health_checks().await.unwrap();
+    loop_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dns_udp_emergency_probes_without_touching_tcp_or_data_cooldowns() {
+    let set = Arc::new(AliveDialerSet::new());
+    let node = id(615);
+    set.register_node(node, "dns-udp".into(), Some("127.0.0.1:1".into()));
+    set.register_idle_group("idle", &[node], Some(Duration::from_secs(3600)));
+    set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(11))));
+    let tcp_calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&tcp_calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let cooldown = Instant::now() + Duration::from_secs(300);
+    for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
+        for family in [IpVersion::V4, IpVersion::V6] {
+            set.states.write().get_mut(&node).unwrap()[alive_index(domain, family)]
+                .cooldown_until = cooldown;
+        }
+    }
+
+    let owner = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        1,
+    );
+    set.notify_check_dns_udp(node);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while set.trigger_pending.lock().contains_key(&node) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    set.shutdown_health_checks().await.unwrap();
+    owner.await.unwrap();
+
+    assert_eq!(
+        set.get_last_latency(node, ProbeDomain::DnsUdp, IpVersion::V4),
+        Some(Duration::from_millis(11))
+    );
+    assert!(tcp_calls.lock().is_empty());
+    assert_eq!(
+        set.get_last_latency(node, ProbeDomain::DataUdp, IpVersion::V4),
+        None
+    );
+    for family in [IpVersion::V4, IpVersion::V6] {
+        assert!(set.should_probe(node, ProbeDomain::DnsUdp, family));
+        for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp] {
+            assert_eq!(
+                set.read_state(node, alive_index(domain, family))
+                    .cooldown_until,
+                cooldown
+            );
+        }
+    }
 }

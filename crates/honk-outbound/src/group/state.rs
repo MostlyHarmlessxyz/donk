@@ -162,6 +162,7 @@ pub struct SelectedProbeWake {
     alive: Option<Arc<AliveDialerSet>>,
     nodes: Vec<uuid::Uuid>,
     url_pins: Vec<(String, String)>,
+    wake_unprobed_assertions: bool,
 }
 
 impl SelectedProbeWake {
@@ -170,6 +171,7 @@ impl SelectedProbeWake {
             alive: None,
             nodes: Vec::new(),
             url_pins: Vec::new(),
+            wake_unprobed_assertions: false,
         }
     }
 
@@ -179,6 +181,9 @@ impl SelectedProbeWake {
         };
         alive.wake_idle_nodes(&self.nodes);
         alive.wake_pinned_url_members(&self.url_pins);
+        if self.wake_unprobed_assertions {
+            alive.wake_unprobed_assertion_groups();
+        }
     }
 }
 
@@ -599,6 +604,7 @@ impl GroupManager {
             alive: Some(Arc::clone(alive)),
             nodes: added_nodes,
             url_pins: added_pins,
+            wake_unprobed_assertions: false,
         }
     }
 
@@ -613,7 +619,9 @@ impl GroupManager {
     /// defer immediate wakeups until the caller releases publication guards.
     pub fn stage_selected_probe_wake(&self) -> SelectedProbeWake {
         let state = self.selector_choice.read();
-        self.publish_fixed_probe_targets_in(&state)
+        let mut wake = self.publish_fixed_probe_targets_in(&state);
+        wake.wake_unprobed_assertions = true;
+        wake
     }
 
     /// Fire the interrupt callback when the group opted into connection

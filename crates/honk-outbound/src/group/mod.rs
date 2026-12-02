@@ -52,6 +52,20 @@ pub use state::{
     SelectorMember, SelectorNetworks, SelectorUpdate,
 };
 
+#[derive(Debug, serde::Serialize)]
+pub struct GroupDegradation<'a> {
+    pub effective_leaf: Option<&'a str>,
+    pub degraded_reason: &'static str,
+    #[serde(skip)]
+    pub selected_member: Option<&'a str>,
+}
+
+pub struct SelectorMigration {
+    pub group: String,
+    pub network: SelectionNetwork,
+    pub member: Option<SelectorMember>,
+}
+
 /// Maximum nesting depth for group → sub-group resolution, shared with
 /// config validation and connectivity. Construction-time cycle breaking
 /// keeps the group graph acyclic; this bound (plus the per-resolution
@@ -844,11 +858,12 @@ impl GroupManager {
                 None => Vec::new(),
             };
         }
+        let check_spec = group.check_spec();
         let ordered = self.order_by_latency(
             candidates,
             SelectionNetwork::Udp,
             ipver,
-            group.check_url.as_deref(),
+            check_spec.as_ref(),
         );
         ordered.into_iter().take(limit).map(|c| c.node).collect()
     }

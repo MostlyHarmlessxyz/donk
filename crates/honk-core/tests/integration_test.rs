@@ -764,3 +764,84 @@ fn test_mode_command_rejects_dae_without_rewriting() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn donk_binary_reports_branded_version() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_donk"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("donk {}\n", honk_core::VERSION)
+    );
+}
+
+#[test]
+fn donk_validate_checks_dae_offline_with_config_in_either_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("runtime");
+    let config = directory.path().join("candidate.dae");
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let source = format!(
+        "global {{ data_dir: '{}' }}\n\
+         subscription {{ provider: 'http://{}/private-token' }}\n\
+         include {{ routing.dae }}\n",
+        data_dir.display(),
+        endpoint.local_addr().unwrap(),
+    );
+    std::fs::write(
+        directory.path().join("routing.dae"),
+        "routing { fallback: direct }",
+    )
+    .unwrap();
+    std::fs::write(&config, &source).unwrap();
+    let path = config.to_str().unwrap();
+    let validate = |args: [&str; 3]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_donk"))
+            .args(args)
+            .current_dir(directory.path())
+            .output()
+            .unwrap()
+    };
+    for flag in ["-c", "--config"] {
+        for args in [["validate", flag, path], [flag, path, "validate"]] {
+            let result = validate(args);
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(result.status.code(), Some(0), "{stderr}");
+            assert!(
+                stderr.contains("Warning code=subscription-not-fetched"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("private-token"), "{stderr}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), source);
+    assert!(!data_dir.exists());
+    assert_eq!(
+        endpoint.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let missing_hosts = format!(
+        "dns {{ use_host: '{}' }}",
+        directory.path().join("missing-hosts.rules").display()
+    );
+    for (source, diagnostic) in [
+        ("routing {", "Error:"),
+        ("global { check_interval: 0s }", "global.check_interval"),
+        (
+            &missing_hosts,
+            "required offline configuration dependency is unavailable",
+        ),
+    ] {
+        std::fs::write(&config, source).unwrap();
+        let result = validate(["validate", "-c", path]);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(result.stdout.is_empty());
+    }
+}

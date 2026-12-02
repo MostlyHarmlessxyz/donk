@@ -435,6 +435,16 @@ impl AliveDialerSet {
                             error
                         );
                     }
+                    HttpProbeResult::AssertionFailure { code, detail } => {
+                        family_failed = true;
+                        tracing::debug!(
+                            "HTTP health check assertion '{}' failed for node '{}' via {}: {}",
+                            code,
+                            node_name,
+                            a,
+                            detail
+                        );
+                    }
                 }
             }
             if !family_ok {
@@ -456,19 +466,20 @@ impl AliveDialerSet {
         any_ok
     }
 
-    /// Probe a group member against a custom per-group check URL
-    /// (sing-box urltest `url` option). `tag` is the member identity the
-    /// result is recorded under (a direct member's node name, or a
-    /// sub-group's tag); `leaf` is the concrete node actually dialed (for
-    /// sub-group member, its current pick). TCP-only HTTP like the global
-    /// path: try up to 3 resolved addresses (any family),
-    /// first success wins. State is tracked per (tag, url) and never
-    /// touches the global six domains.
-    pub(super) async fn probe_node_with_url(
+    /// Probe a group member against a custom per-group check specification
+    /// (`check_url` plus optional HTTP method and response assertions). `tag`
+    /// is the member identity the result is recorded under (a direct member's
+    /// node name, or a sub-group's tag); `leaf` is the concrete node actually
+    /// dialed (for a sub-group member, its current pick). Try up to 3 resolved
+    /// addresses (any family), first success wins; a confirmed response
+    /// assertion failure stops immediately and excludes the member for this
+    /// spec only without touching the global six health domains.
+    pub(super) async fn probe_node_with_spec(
         &self,
+        group: &str,
         tag: &str,
         leaf: Uuid,
-        url: &str,
+        spec: &honk_config::check::GroupCheckSpec,
         timeout: Duration,
         native: Option<(GroupProbeContext, Uuid)>,
     ) -> bool {
@@ -477,14 +488,14 @@ impl AliveDialerSet {
         };
         let cancel = permit.cancellation();
         // direct/block exemption, same rationale as probe_node. The
-        // vacuous success still advances the (tag, url) liveness machine:
+        // vacuous success still advances the (tag, spec) liveness machine:
         // the tag may carry failures earned by a previous non-builtin leaf,
         // and leaving them would filter this member forever.
         if matches!(
             leaf,
             honk_config::config::DIRECT_NODE_ID | honk_config::config::BLOCK_NODE_ID
         ) {
-            self.mark_url_probe_succeeded(tag, url);
+            self.mark_url_probe_succeeded_spec(tag, spec);
             return true;
         }
         let registration = self.registered.read().nodes.get(&leaf).cloned();
@@ -492,6 +503,7 @@ impl AliveDialerSet {
         let Some(ref prober) = prober_opt else {
             return false;
         };
+        let url = spec.url.as_str();
         let addrs = match self.check_ips_for_url(url).await {
             Ok(addrs) => addrs,
             Err(_) => {
@@ -508,7 +520,7 @@ impl AliveDialerSet {
                 url,
                 tag
             );
-            self.record_url_probe_failure(tag, url);
+            self.record_url_probe_failure_spec(tag, spec);
             return false;
         }
 
@@ -516,7 +528,7 @@ impl AliveDialerSet {
         let mut failed = false;
         for a in addrs.into_iter().take(3) {
             let outcome = prober
-                .probe_http(leaf, a, url, timeout, cancel.clone())
+                .probe_http_spec(leaf, a, spec, timeout, cancel.clone())
                 .await;
             if let (Some(observation), Some((context, epoch))) = (outcome.observation, native) {
                 self.record_group_health_observation(
@@ -530,7 +542,7 @@ impl AliveDialerSet {
             match outcome.result {
                 HttpProbeResult::Cancelled => {
                     if failed {
-                        self.record_url_probe_failure(tag, url);
+                        self.record_url_probe_failure_spec(tag, spec);
                     }
                     return any_ok;
                 }
@@ -543,12 +555,16 @@ impl AliveDialerSet {
                         elapsed.as_millis(),
                         url
                     );
-                    self.record_url_probe_success(tag, url, elapsed);
+                    self.record_url_probe_success_spec(tag, spec, elapsed);
                     any_ok = true;
                     break;
                 }
                 HttpProbeResult::LocalRefusal(error) => {
                     tracing::debug!(%error, "Custom HTTP health probe locally refused");
+                    return false;
+                }
+                HttpProbeResult::AssertionFailure { code, detail } => {
+                    self.record_url_probe_assertion_failure(group, tag, leaf, spec, code, detail);
                     return false;
                 }
                 HttpProbeResult::SetupFailure(error) => {
@@ -582,9 +598,23 @@ impl AliveDialerSet {
                 leaf,
                 url
             );
-            self.record_url_probe_failure(tag, url);
+            self.record_url_probe_failure_spec(tag, spec);
         }
         any_ok
+    }
+
+    #[cfg(test)]
+    pub(super) async fn probe_node_with_url(
+        &self,
+        tag: &str,
+        leaf: Uuid,
+        url: &str,
+        timeout: Duration,
+        native: Option<(GroupProbeContext, Uuid)>,
+    ) -> bool {
+        let spec = honk_config::check::GroupCheckSpec::plain(url);
+        self.probe_node_with_spec("test", tag, leaf, &spec, timeout, native)
+            .await
     }
 
     /// Raw TCP connect health check when no HTTP prober or check URL is configured.
@@ -822,6 +852,17 @@ impl AliveDialerSet {
         timeout: Duration,
         registration: Option<Arc<RegisteredNode>>,
     ) -> bool {
+        self.probe_node_udp_domains(node_id, timeout, registration, None)
+            .await
+    }
+
+    pub(super) async fn probe_node_udp_domains(
+        &self,
+        node_id: Uuid,
+        timeout: Duration,
+        registration: Option<Arc<RegisteredNode>>,
+        only: Option<ProbeDomain>,
+    ) -> bool {
         let Ok(permit) = self.acquire_health_probe() else {
             return false;
         };
@@ -856,7 +897,11 @@ impl AliveDialerSet {
             .probe_udp(node_id, timeout, permit.cancellation())
             .await;
         for observation in outcome.observations.into_iter().flatten() {
-            self.record_health_observation(node_id, registration.as_ref(), observation);
+            if only.is_none_or(|domain| {
+                (observation.purpose == HealthPurpose::Dns) == (domain == ProbeDomain::DnsUdp)
+            }) {
+                self.record_health_observation(node_id, registration.as_ref(), observation);
+            }
         }
         let measured = |result: Option<anyhow::Result<Duration>>| {
             result.filter(|result| {
@@ -865,7 +910,24 @@ impl AliveDialerSet {
                     .is_err_and(crate::proxy::is_packet_rejection)
             })
         };
-        match (measured(outcome.dns), measured(outcome.data_path)) {
+        let (dns, data) = (measured(outcome.dns), measured(outcome.data_path));
+        if let Some(domain) = only {
+            let sample = if domain == ProbeDomain::DnsUdp {
+                dns
+            } else {
+                match dns {
+                    success @ Some(Ok(_)) => success,
+                    other => data.or(other),
+                }
+            };
+            let Some(sample) = sample else { return false };
+            let elapsed = sample.ok();
+            for ipver in IPVERS {
+                self.apply_probe_result(node_id, registration.as_ref(), domain, ipver, elapsed);
+            }
+            return elapsed.is_some();
+        }
+        match (dns, data) {
             (Some(Ok(elapsed)), _) => {
                 tracing::debug!(
                     "UDP health check succeeded for node '{}' ({}ms)",

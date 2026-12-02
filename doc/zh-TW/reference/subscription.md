@@ -76,16 +76,17 @@ dns {
 
 | Clash 欄位 | 匯入行為 |
 | --- | --- |
-| `proxy-server-nameserver` | 非空時選擇節點專用解析分支。 |
-| `proxy-server-nameserver-policy` | 優先比對專用分支的節點網域；必須同時設定非空專用上游清單。 |
+| `proxy-server-nameserver` | 非空時選擇節點專用解析分支；若 UDP/TCP 項目指向 Clash 自身的 `dns.listen` 回環或同位址連接埠，則自動忽略以避免自轉發迴路並改用 `nameserver`。 |
+| `proxy-server-nameserver-policy` | 優先比對專用分支的節點網域；必須同時設定非空專用上游清單（若剝離自監聽項目後清單為空，則該原則仍作用於 `nameserver`）。 |
 | `nameserver-policy` | 沒有專用分支時比對節點網域。 |
 | `nameserver` | 一般分支預設上游；只有 policy 時，未符合的節點沿用本機 bootstrap。 |
+| `hosts` | 頂層 Clash `hosts` 對應（`use-hosts` 預設 `true`，`use-hosts: false` 時略過）於此訂閱節點網域的本機 `use_host` 別名與原網域明確 `subtag()` 規則之後生效，可解析為靜態 IP（受 `ipv6: false` 限制）或受限網域別名（最多 8 跳），別名目標繼續經由 `subtag()`、訂閱匯入 DNS 與 bootstrap。 |
 | `default-nameserver` | 只解析 DNS 上游本身的網域。明確設定的清單必須非空，端點主機必須為 IP；省略時沿用本機 bootstrap。 |
-| `ipv6` | 明確的 `false` 停用匯入策略的 AAAA 查詢；`true` 不越過本機位址族限制。 |
+| `ipv6` | 明確的 `false` 停用匯入策略的 AAAA 查詢及 `hosts` 中的靜態 IPv6 項目；`true` 不越過本機位址族限制。 |
 
 上游接受字串或清單，支援裸 IP 及大小寫不敏感的 UDP、TCP、TLS、HTTPS、HTTP/3（`h3://` 或 `http3://`）與 QUIC URL。HTTPS 與 HTTP/3 保留連接埠、路徑和查詢字串。網域鍵支援精確比對、`+.example.com`（本身和所有子網域）、`.example.com`（子網域）及 `*.example.com`（單層子網域）；字面標籤優先於單層萬用字元，後者優先於字尾。清單並行查詢，首個未截斷的有效 NOERROR 或 NXDOMAIN 回應勝出；NXDOMAIN 和空答案不會改用另一套策略。
 
-匯入上游透過帶 bypass mark 的直連 socket 存取。`default-nameserver` 不經節點解析器或代理；明確選擇它之後，失敗不會轉用系統 DNS。節點策略一旦選定，解析失敗就使該節點連線失敗。
+匯入上游透過帶 bypass mark 的直連 socket 存取。`default-nameserver` 不經節點解析器或代理；當明確的 `default-nameserver` 清單失敗（本機容量或取消拒絕除外）且已設定 `global.bootstrap_resolver` 時，會退回使用 `global.bootstrap_resolver`，且絕不退回 `/etc/resolv.conf` 系統 DNS。節點策略一旦選定，解析失敗就使該節點連線失敗。
 
 成功重新整理將節點和 DNS 一起發布，包括只有 DNS 變更的情況。有效新本文沒有 DNS 時清除舊策略；下載、解析或發布失敗則保留目前節點與 DNS。啟動從完整快取本文復原，使用相同解析器。重新載入採用目前已接受節點攜帶的 DNS 來源；開啟匯入時編譯此來源，來源無效則拒絕重新載入，關閉時撤銷策略，不需重新啟動。
 
@@ -93,7 +94,7 @@ dns {
 
 此功能只匯入節點 DNS，不載入完整 Clash 設定。監聽、FakeIP、TUN、代理群組和全域流量規則不匯入。Mihomo 的完整設定載入和 proxy-provider 重新整理是不同操作，後者不會合併全域 DNS。
 
-每個上游清單最多接受 8 個項目，單一訂閱最多接受 512 條策略規則和 64 個唯一上游伺服器，重複宣告的上游在同一訂閱內共用傳輸池。不支援的有效 DNS 語義會以欄位路徑和清單序號診斷拒絕候選：geosite/rule-set policy、URL userinfo、DNS URL fragment（包括 `#skip-cert-verify=true` 或代理選擇）、連接埠 `0`、`respect-rules: true`，以及一般分支中的 `fallback`/`fallback-filter`。專用分支不繼承一般 fallback，也不會把過濾語義簡化為逾時備援。缺少 DNS、null 或空區塊表示沒有匯入策略。非 Clash 訂閱維持原有行為。
+每個上游清單最多接受 8 個項目，單一訂閱最多接受 512 條策略規則、512 條 `hosts` 項目（別名鏈最多 8 跳）和 64 個唯一上游伺服器，重複宣告的上游在同一訂閱內共用傳輸池。不支援的有效 DNS 語義會以欄位路徑和清單序號診斷拒絕候選：geosite/rule-set policy、URL userinfo、DNS URL fragment（包括 `#skip-cert-verify=true` 或代理選擇）、連接埠 `0`、`respect-rules: true`，以及一般分支中的 `fallback`/`fallback-filter`。專用分支不繼承一般 fallback，也不會把過濾語義簡化為逾時備援。缺少 DNS、null 或空區塊表示沒有匯入策略。非 Clash 訂閱維持原有行為。
 
 `import_dns` 接受現有布林字面值，無效值拒絕設定。關閉時只保留 DNS 來源中繼資料，不驗證也不執行。診斷不輸出完整上游 URL 或憑證資料。
 
@@ -328,7 +329,7 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-空行、註釋和 Shadowrocket 的 `REMARKS=`、`STATUS=` 中繼資料行，honk 會忽略，也不產生節點 warning。其餘每行交給 `Node::from_share_link` 解析；不支援或格式錯誤的行會略過並記 warning。honk 不執行代理外掛，所以帶非空外掛值的分享連結也略過。正文裡沒有一個受支援的節點 URI 時，包括只有中繼資料的正文，honk 拒絕整個正文。標準的分享連結欄位和協定見[節點參考](./nodes.md)。
+空行、註釋和 Shadowrocket 的 `REMARKS=`、`STATUS=` 中繼資料行，honk 會忽略，也不產生節點 warning。其餘每行交給 `Node::from_share_link` 解析；不支援或格式錯誤的行會略過並記 warning，格式錯誤或不支援的 ECH 條目（例如無效的 Base64/RFC 9849 酬載、衝突的 ECH 查詢參數或不支援的 `ech=` 解析器 URL）會逐條略過（`malformed-subscription-entry`），不會拒絕同一訂閱中的正常節點。honk 不執行代理外掛，所以帶非空外掛值的分享連結也略過。正文裡沒有一個受支援的節點 URI 時，包括只有中繼資料的正文，honk 拒絕整個正文。標準的分享連結欄位和協定見[節點參考](./nodes.md)。
 
 ### Clash YAML 與 JSON
 
@@ -352,6 +353,7 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 | `skip-cert-verify`、`skip_cert_verify`、`insecure` | `skip_cert_verify` | 須使用原生布林值；已提供的別名必須一致。 |
 | `fingerprint`、`pin-sha256`、`pin_sha256` | `tls_pin_sha256` | 葉憑證 SHA-256 固定值，十六進位，忽略冒號和空白；它取代 PKI 與主機名稱驗證。所有 TLS 協定都會匯入 Clash 的 `fingerprint`，不帶 TLS 的協定則略過該條目。已提供的別名必須一致。 |
 | `alpn` | `tls_alpn` | raw TCP TLS 的有序字串清單或逗號分隔字串；XHTTP 只接受 H2，省略時正規化為 `["h2"]`。QUIC 保留下文的協定專屬規則。 |
+| `ech-opts` | `ech_enabled`、`ech_config` | 包含布林值 `enable`、可選靜態 Base64 `config`（省略或為空時開啟 DNS 探索）與 `query-server-name` 的對映。停用或 null 的區塊即使出現在非 TLS 協定上也會被忽略。活躍的 `enable: true` 會拒絕非 TLS 協定、未知的活躍子鍵以及僅用於探索的 `query-server-name`（`unsupported-subscription-entry`；靜態 `config` 優先於 `query-server-name`），並拒絕 `tls: false` 或無效的型別／`config`（`malformed-subscription-entry`）。 |
 | `disable-sni`, `disable_sni` | — | `true` 時略過該條目；`false` 可以接受。 |
 | `dialer-proxy`, `dialer_proxy` | `chain` | 可選字串，指向同一正文裡另一個帶明確名稱的 `proxies` 條目；已提供的別名必須一致。見[鏈式代理條目](#鏈式代理條目)。 |
 
@@ -370,10 +372,16 @@ Clash 的 `dialer-proxy` / `dialer_proxy` 和 sing-box 的 `detour` 會把同一
 | 協定 | 匯入的選項 |
 | --- | --- |
 | Hysteria2 | `password`/`auth`，以及 `obfs: salamander` 與 `obfs-password`。支援上傳/下載頻寬、`ports`/`mport`/`port-hopping`/`port_hopping` 跳躍埠範圍、`hop-interval`/`mhop`、接收視窗、MTU 與 MTU 探索設定。 |
-| TUIC | UUID/密碼、擁塞控制、ALPN、接收視窗、MTU。 |
+| TUIC | UUID 與密碼、壅塞控制、ALPN、接收視窗、MTU 與路徑 MTU 探索。 |
+| Juicity | UUID 與密碼、MTU 與路徑 MTU 探索。 |
 | AnyTLS | `idle-session-check-interval`、`idle-session-timeout`、`min-idle-session`。 |
+| VMess | `udp-over-tcp` 與 `udp_over_tcp` 都接受布林值或物件。`true` 或 `{enabled: true, version: 2}` 會啟用 UoT v2，版本可省略或設為 `0`、`2`。啟用其他封包編碼、逐包位址封裝或多工會使條目遭拒。 |
 
-明確關閉的 feature block 按停用處理，honk 不會把它當成已啟用的不支援的 feature。原生支援 UDP 的協定接受 `udp: true`；VMess 沒有 UDP 路徑，honk 忽略這個宣告，節點仍按 TCP 匯入。節點模型保留不了明確 UDP 限制時，honk 拒絕匯入。
+Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery` 和 `disablePathMTUDiscovery`。設為 `true` 即可停用路徑 MTU 探索。Clash 會忽略 `null`，其餘已設定的別名須使用相同的布林值。其他協定若帶有生效的值，該項目會以 `unsupported-subscription-entry` 遭拒。`false`、`null`、`0` 和 `""` 等未生效的值會被忽略。
+
+明確關閉的 feature block 按停用處理，honk 不會把它當成已啟用的不支援的 feature。VMess 單獨設定 `udp: true` 時仍只啟用 TCP。即使已啟用 UoT v2，`udp: false` 仍會停用 UDP。節點模型保留不了明確 UDP 限制時，honk 拒絕匯入。
+
+啟用 VMess UoT 時，非零 `alterId`（別名為 `alter_id`、`alter-id`）或 UoT 物件中生效的未知選項，會使該項目以 `unsupported-subscription-entry` 略過。非整數 `version`（包括字串 `"2"`）會得到 `malformed-subscription-entry`。停用 UoT 時，帶有舊版 `alterId` 的 Clash 項目仍可匯入為純 TCP 節點。v2rayN JSON 匯入器仍會忽略 `aid`。
 
 TUIC 允許省略密碼或使用空密碼。Hysteria2 和 Juicity 接受與執行時固定選擇一致的 `h3` ALPN。
 
@@ -477,9 +485,12 @@ TLS/SNI、REALITY、WebSocket/gRPC 升級 header、VLESS 封包選項，以及�
 | 來源特有情況 | 匯入行為 |
 | --- | --- |
 | WebSocket `transport.headers` | `Host` 保留為獨立的 string 欄位，重複的 Host 別名會被拒絕。其他 string 值原樣保留，空字串也算；null 忽略，其他型別會讓條目被拒絕。名稱和值遵循[節點 header 約定](./nodes.md#欄位)。 |
+| VMess `udp_over_tcp` | 這是 honk 匯入 sing-box 格式項目時接受的擴充。`true` 或含 `enabled: true` 的物件會啟用 UoT v2，版本可省略或設為整數 `2`。`network: tcp` 停用 UDP。sing-box 1.12 的 VMess 入站支援 UoT v2，官方 1.12 VMess 出站設定沒有這個欄位。 |
 | VLESS 未啟用 H2MUX/UoT 封裝，且沒有明確 `packet_encoding` 選擇其他路徑 | 使用 Single XUDP 並允許 UDP。這是 sing-box 匯入的預設值，不是 Auto 的全域意義。 |
 | gRPC 服務名為空或省略 | 保留 sing-box 的空服務名，不使用 honk 的 `GunService` 預設值。 |
 | Hysteria2 提供 `server_ports`，未提供 `server_port` | 以第一個跳躍埠作為名義 endpoint。 |
+| Hysteria2、TUIC 或 Juicity 的 `disable_path_mtu_discovery` / `disable_mtu_discovery` | 選用；提供時任選一個鍵並填入布林值。`true` 會停用路徑 MTU 探索。同時提供兩個鍵（即使值相同），或填入 `null` 等非布林值時，honk 會略過該項目。 |
+| `tls.ech` | 包含布林值 `enabled`、可選 `config`（單一 `-----BEGIN ECH CONFIGS-----` PEM 字串或行陣列；省略或為空時開啟 DNS 探索）、`config_path` 與 `query_server_name` 的物件。非活躍區塊（`enabled` 缺失、`null` 或 `false`）會被忽略。`tls.enabled: false` 與活躍 `ech.enabled: true` 的組合、活躍的 `config_path`、僅用於探索的 `query_server_name`（靜態 `config` 優先）、非 `ECH CONFIGS`／多區塊／帶標頭行／尾部多餘內容的 PEM、無效的 Base64/RFC 9849 酬載以及未知的活躍 ECH 子欄位都會以 `malformed-subscription-entry` 略過該條目。 |
 | 節點級 uTLS 指紋提示 | 不覆寫 honk 的行程級 TLS 選擇。 |
 | 代理 `detour` | 依明確 `tag` 在具體代理 `outbounds` 之間解析同一訂閱內的 2–4 跳鏈，與 Clash [`dialer-proxy`](#鏈式代理條目)共用驗證、`chain-hop-<uuid>` 支撐節點產生及去識別化診斷規則。 |
 
@@ -501,6 +512,8 @@ TLS/SNI、REALITY、WebSocket/gRPC 升級 header、VLESS 封包選項，以及�
 
 允許為空的可選記錄憑據會逐位元組保留空字串和帶引號的空白，包括 SOCKS 使用者名稱和密碼、Hysteria2 認證值、TUIC 密碼。明確空值仍優先於位置參數；要求非空憑據的協定仍然拒絕空值。
 
+`hysteria2`、`tuic` 和 `juicity` 文字記錄接受 [Clash 的五個 MTU 探索別名](#協定專屬選項)，參數名稱與值均不區分大小寫。`1`、`true`、`yes`、`on` 會停用探索，`0`、`false`、`no`、`off` 則維持啟用。任一值為空或無效，或重複設定的值轉換後不一致時，honk 會略過該筆記錄。
+
 honk 在賦值前比較記錄裡的 `transport`/`network` 流傳輸宣告；重複 key 也比。空字串和 `tcp` 都表示裸 TCP。宣告衝突或含不支援的傳輸方式時，honk 拒絕該條目。
 
 AnyTLS 記錄裡的 `network` 表示封包 capability，不是流傳輸方式。honk 在選擇前驗證所有重複的 `network`、`udp` 和 `udp-relay` 值。等價宣告保留第一個明確網路值的寫法；只要有一個值無效或衝突，honk 就拒絕該記錄。
@@ -513,7 +526,7 @@ Surge 的 `server-cert-fingerprint-sha256` 對映到 honk 的葉憑證 pin，兩
 
 honk 在賦值前比較記錄裡的 `skip-cert-verify`、`allow-insecure`、`insecure`，以及取反後的 `tls-verification`。`tls-verification=false,insecure=true` 算一致；`tls-verification=true,insecure=true` 時，honk 拒絕該條目。記錄文字只接受不區分大小寫的 `true/yes/1/on` 和 `false/no/0/off`；空字串和 `t/y/f/n` 仍是無效值。憑證固定規則的限制不變。
 
-Quantumult X 裡有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定憑證設定，honk 會拒絕：honk 的葉憑證 pin 替代 PKI，不能替換一個尚未確認等價的外部驗證約定。明確設定 `tls-verification=false` 時，QX 會忽略這兩類 pin，匯入後保留這種停用驗證的行為。有效的 QX REALITY 會按[官方設定](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自訂的 `tls-alpn` 和 session-ticket 設定；普通 TLS 沒有這個例外。舊 VMess `aead=false`、啟用的 Shadowsocks UoT/SSR、不支援的 TLS ALPN，以及停用 TLS session 重用，honk 都會拒絕，不會直接忽略。
+Quantumult X 裡有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定憑證設定，honk 會拒絕：honk 的葉憑證 pin 替代 PKI，不能替換一個尚未確認等價的外部驗證約定。明確設定 `tls-verification=false` 時，QX 會忽略這兩類 pin，匯入後保留這種停用驗證的行為。有效的 QX REALITY 會按[官方設定](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自訂的 `tls-alpn` 和 session-ticket 設定；普通 TLS 沒有這個例外。舊 VMess `aead=false`、啟用的 Shadowsocks UoT/SSR、不支援的 TLS ALPN，以及停用 TLS session 重用，honk 都會拒絕，不會直接忽略。用戶端記錄不支援 ECH；活躍的 ECH 選項仍會拒絕該記錄。
 
 ## 離線解析與探測
 

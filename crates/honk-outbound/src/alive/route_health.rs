@@ -660,6 +660,9 @@ impl AliveDialerSet {
                     if key.scope.role() == UdpHopRole::Framing {
                         self.record_dial_failure(node, domain, family);
                     }
+                    if node_changed && self.is_registered(node) {
+                        self.notify_check_for_domain(node, domain);
+                    }
                 }
             } else if self
                 .states

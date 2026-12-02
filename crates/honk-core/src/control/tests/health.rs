@@ -1452,3 +1452,347 @@ async fn control_plane_noop_reload_clears_override_and_runs_callbacks_after_conf
         "NOOP reload must release config write guard before running clear_override callbacks"
     );
 }
+
+#[tokio::test]
+async fn proxy_http_prober_enforces_group_check_assertions_and_recovers() {
+    use honk_config::check::GroupCheckSpec;
+    use honk_config::group::{Group, GroupPolicy};
+    use honk_outbound::alive::{ProbeCancellation, UrlExclusion};
+    use std::sync::atomic::AtomicBool;
+
+    let poisoned = Arc::new(AtomicBool::new(true));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let poisoned_bg = Arc::clone(&poisoned);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let poisoned_conn = Arc::clone(&poisoned_bg);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    let Ok(n) = reader.read_line(&mut req_line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    loop {
+                        let mut hdr = String::new();
+                        match reader.read_line(&mut hdr).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let response: &[u8] = if req_line.starts_with("HEAD ") {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                    } else if poisoned_conn.load(Ordering::Acquire) {
+                        b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect&pval=yes&q=https://www.google.com/\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                    };
+                    if reader.get_mut().write_all(response).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let check_url = format!("http://{server_addr}/");
+    let a = canonical_socks5("node-a", "127.0.0.1", 2401, None);
+    let b = canonical_socks5("node-b", "127.0.0.1", 2402, None);
+    let mut config = Config::default();
+    config.global.nfqueue_enable = false;
+    config.ensure_builtin_nodes();
+    config.nodes.extend([a.clone(), b.clone()]);
+    config.groups = vec![
+        Group {
+            name: "google".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: vec![a.id, b.id],
+            check_url: Some(check_url.clone()),
+            check_http_method: Some("GET".into()),
+            check_expect_status: Some("200".into()),
+            check_reject_location: Some("pref=hkredirect".into()),
+            ..Default::default()
+        },
+        Group {
+            name: "plain".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: vec![a.id, b.id],
+            check_url: Some(check_url.clone()),
+            ..Default::default()
+        },
+    ];
+    let google_spec = config.groups[0].check_spec().unwrap();
+    let plain_spec = GroupCheckSpec::plain(&check_url);
+    let plane = control_plane(config);
+    plane.alive_set().enable_health_history();
+
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(DirectConnectHandler),
+    ));
+    let prober = Arc::new(crate::control::probers::http::ProxyHttpProber::new(
+        plane.config_handle(),
+        Arc::new(registry),
+        plane.runtime_registry(),
+        "HEAD".into(),
+        plane.group_manager(),
+    ));
+
+    // Direct prober check: HEAD warm-up is 200, GET returns 302 with pref=hkredirect.
+    let outcome = prober
+        .probe_http_spec(
+            a.id,
+            server_addr,
+            &google_spec,
+            Duration::from_secs(2),
+            ProbeCancellation::default(),
+        )
+        .await;
+    let HttpProbeResult::AssertionFailure { code, detail } = outcome.result else {
+        panic!("expected assertion failure, got {:?}", outcome.result);
+    };
+    assert_eq!(code, "location_rejected");
+    assert!(detail.contains("pref=hkredirect"));
+    let obs = outcome.observation.expect("health observation");
+    assert_eq!(obs.error, Some("location_rejected"));
+
+    // Run a real health cycle with only node-a poisoned (node-b fails over to clean
+    // once we check direct cycle exclusion). Here both nodes hit the same mock server,
+    // so verify node-a is immediately excluded from `google` while remaining alive in
+    // `plain` and in the global TCP domain.
+    plane
+        .alive_set()
+        .set_http_probe(prober, check_url.clone(), "HEAD".into())
+        .await;
+    plane.alive_set().mark_group_active("google");
+    plane.alive_set().mark_group_active("plain");
+    plane
+        .alive_set()
+        .run_health_check_cycle_concurrent(Duration::from_secs(2), 4)
+        .await;
+
+    assert!(!plane.alive_set().is_alive_for_spec("node-a", &google_spec));
+    assert!(
+        plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("node-a", &google_spec)
+    );
+    assert!(plane.alive_set().is_alive_for_spec("node-a", &plain_spec));
+    assert!(
+        plane
+            .alive_set()
+            .is_alive_for(a.id, ProbeDomain::Tcp, IpVersion::V4)
+    );
+    assert_eq!(
+        plane
+            .alive_set()
+            .url_exclusion_for_spec("node-a", &google_spec),
+        Some(UrlExclusion {
+            code: "location_rejected",
+            detail,
+        })
+    );
+    // Both members are excluded in `google`, so neither TCP nor UDP selects them.
+    assert!(plane.group_manager().read().select_node("google").is_none());
+    assert!(
+        plane
+            .group_manager()
+            .read()
+            .select_node_for_domain("google", ProbeDomain::DataUdp, IpVersion::V4)
+            .is_none()
+    );
+    // `plain` shares the same URL without assertions and still selects a node.
+    assert!(plane.group_manager().read().select_node("plain").is_some());
+
+    // Once the exit stops redirecting and a network change / re-probe runs,
+    // a verified passing probe clears the exclusion and restores selection.
+    poisoned.store(false, Ordering::Release);
+    plane.alive_set().notify_network_change();
+    plane
+        .alive_set()
+        .run_health_check_cycle_concurrent(Duration::from_secs(2), 4)
+        .await;
+    assert!(plane.alive_set().is_alive_for_spec("node-a", &google_spec));
+    assert_eq!(
+        plane
+            .alive_set()
+            .url_exclusion_for_spec("node-a", &google_spec),
+        None
+    );
+    assert!(plane.group_manager().read().select_node("google").is_some());
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_plane_eagerly_probes_assertion_group_from_startup_and_reload_while_idle() {
+    use honk_config::group::{Group, GroupPolicy};
+    use honk_outbound::alive::ProbeCancellation;
+    use std::collections::HashSet;
+
+    struct NodeAwareAssertionProber {
+        poisoned: HashSet<uuid::Uuid>,
+        probed_urls: Arc<Mutex<Vec<(uuid::Uuid, String)>>>,
+    }
+
+    impl HttpProber for NodeAwareAssertionProber {
+        fn probe_http(
+            &self,
+            node_id: uuid::Uuid,
+            _: SocketAddr,
+            url: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.probed_urls.lock().push((node_id, url.to_owned()));
+            Box::pin(async { HttpProbeResult::WarmSuccess(Duration::from_millis(8)).into() })
+        }
+
+        fn probe_http_spec(
+            &self,
+            node_id: uuid::Uuid,
+            _: SocketAddr,
+            spec: &honk_config::check::GroupCheckSpec,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            self.probed_urls.lock().push((node_id, spec.url.clone()));
+            let result = if spec.has_assertions() && self.poisoned.contains(&node_id) {
+                HttpProbeResult::AssertionFailure {
+                    code: "location_rejected",
+                    detail: "HTTP 302 Location matched 'pref=hkredirect'".into(),
+                }
+            } else {
+                HttpProbeResult::WarmSuccess(Duration::from_millis(12))
+            };
+            Box::pin(async move { result.into() })
+        }
+    }
+
+    let a_poison = canonical_socks5("us-poison-a", "127.0.0.1", 2501, None);
+    let b_clean = canonical_socks5("us-clean-b", "127.0.0.1", 2502, None);
+    let c_poison = canonical_socks5("us-poison-c", "127.0.0.1", 2503, None);
+    let plain_node = canonical_socks5("plain-node", "127.0.0.1", 2504, None);
+    let google_url = "http://127.0.0.1:80/google";
+    let plain_url = "http://127.0.0.1:80/plain";
+
+    let build_config = |google_nodes: Vec<uuid::Uuid>| {
+        let mut config = Config::default();
+        config.global.nfqueue_enable = false;
+        config.ensure_builtin_nodes();
+        config.nodes.extend([
+            a_poison.clone(),
+            b_clean.clone(),
+            c_poison.clone(),
+            plain_node.clone(),
+        ]);
+        config.groups = vec![
+            Group {
+                name: "google".into(),
+                policy: GroupPolicy::Score,
+                nodes: google_nodes,
+                check_url: Some(google_url.into()),
+                check_http_method: Some("GET".into()),
+                check_expect_status: Some("200".into()),
+                check_reject_location: Some("pref=hkredirect".into()),
+                ..Default::default()
+            },
+            Group {
+                name: "plain".into(),
+                policy: GroupPolicy::URLTest,
+                nodes: vec![plain_node.id],
+                check_url: Some(plain_url.into()),
+                ..Default::default()
+            },
+        ];
+        config
+    };
+
+    let initial = build_config(vec![a_poison.id, b_clean.id]);
+    let google_spec = initial.groups[0].check_spec().unwrap();
+    let plane = control_plane(initial);
+    let probed_urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = Arc::new(NodeAwareAssertionProber {
+        poisoned: HashSet::from([a_poison.id, c_poison.id]),
+        probed_urls: Arc::clone(&probed_urls),
+    });
+    plane
+        .alive_set()
+        .set_http_probe(prober, "http://127.0.0.1:1/global".into(), "HEAD".into())
+        .await;
+
+    // Start the health loop with a long period and NO traffic selecting either group.
+    let loop_task = plane
+        .alive_set()
+        .spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(1));
+    for _ in 0..20 {
+        if plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-a", &google_spec)
+            && plane.alive_set().has_spec_state("us-clean-b", &google_spec)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(plane.alive_set().is_group_idle("google"));
+    assert!(
+        plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-a", &google_spec)
+    );
+    assert!(plane.alive_set().has_spec_state("us-clean-b", &google_spec));
+    assert!(
+        !probed_urls.lock().iter().any(|(_, url)| url == plain_url),
+        "idle plain check_url group must not probe eagerly at startup"
+    );
+
+    // Advance past the initial stagger jitter (<= 5s) so the next periodic tick
+    // is 3600s away while `google` remains completely idle.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    assert!(plane.alive_set().is_group_idle("google"));
+
+    // Reload adding a new poisoned node (`us-poison-c`) while keeping the same spec
+    // and keeping `google` idle: publish_group_probe_state + SelectedProbeWake::wake
+    // must immediately wake and probe `us-poison-c` before the 3600s periodic tick.
+    let reloaded = build_config(vec![c_poison.id, a_poison.id, b_clean.id]);
+    assert!(
+        plane
+            .reload_runtime_config(reloaded, Default::default())
+            .await
+    );
+    for _ in 0..20 {
+        if plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-c", &google_spec)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        plane
+            .alive_set()
+            .is_assertion_excluded_for_spec("us-poison-c", &google_spec),
+        "reload adding a new member to an idle assertion group must wake eager probe"
+    );
+
+    // First selection ever after startup + reload must land on the clean member.
+    assert_eq!(
+        plane
+            .group_manager()
+            .read()
+            .select_node("google")
+            .map(|node| node.id),
+        Some(b_clean.id)
+    );
+
+    plane.alive_set().shutdown_health_checks().await.unwrap();
+    loop_task.await.unwrap();
+}

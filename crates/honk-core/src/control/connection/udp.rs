@@ -547,6 +547,16 @@ impl ControlPlaneHandle {
         // The same accounting identity survives candidate selection and driver publication.
         lease.set_connection_guard(self.stats.track_outbound(outbound_tracker.clone()));
 
+        let all_block =
+            super::tcp::only_block_nodes(plan.targets.iter().map(|target| &target.node));
+        if all_block {
+            crate::control::group_degradation::warn(
+                &selection_manager,
+                &outbound_name,
+                ProbeDomain::DataUdp,
+                plan.health_family,
+            );
+        }
         if plan.targets.is_empty() {
             #[cfg(feature = "ebpf")]
             if let Some((verdicts, identity)) = &pending {
@@ -556,7 +566,7 @@ impl ControlPlaneHandle {
                 "No available candidate nodes for UDP outbound '{}' ({})",
                 outbound_name, client_addr
             );
-            self.probe_unavailable_group(&outbound_name);
+            self.probe_unavailable_group(&outbound_name, ProbeDomain::DataUdp);
             outbound_tracker.increment_errors();
             if let Some(terminal) = &native_terminal {
                 terminal.outcome(UdpTerminal::NoAvailableCandidate);
@@ -584,9 +594,6 @@ impl ControlPlaneHandle {
             #[cfg(feature = "native-api")]
             kernel_enforcement(observation, "activate_proxy", None);
         }
-
-        let all_block =
-            super::tcp::only_block_nodes(plan.targets.iter().map(|target| &target.node));
 
         let transport_deadline =
             tokio::time::Instant::now() + overall_dial_timeout(connect_timeout);

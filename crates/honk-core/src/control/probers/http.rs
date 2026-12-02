@@ -80,12 +80,12 @@ impl ProxyHttpProber {
     }
 }
 
-impl honk_outbound::alive::HttpProber for ProxyHttpProber {
-    fn probe_http(
+impl ProxyHttpProber {
+    fn probe_http_spec_impl(
         &self,
         node_id: uuid::Uuid,
         addr: SocketAddr,
-        url: &str,
+        spec: honk_config::check::GroupCheckSpec,
         timeout: Duration,
         cancel: honk_outbound::alive::ProbeCancellation,
     ) -> std::pin::Pin<
@@ -94,8 +94,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
         let node = self.find_node(node_id);
         let registry = self.proxy_registry.clone();
         let generation = self.runtime_registry.read().clone();
-        let check_url = url.to_string();
-        let check_method = self.check_method.clone();
+        let default_check_method = self.check_method.clone();
         let config = self.config.clone();
         let group_manager = self.group_manager.clone();
 
@@ -136,18 +135,29 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 }
             };
 
-            let request = match honk_outbound::urltest::health_http_probe_request(
-                &check_url,
-                &check_method,
-            ) {
-                Ok(request) => request,
+            let check_method = spec
+                .http_method
+                .as_deref()
+                .unwrap_or(default_check_method.as_str());
+            let assertion = match honk_outbound::urltest::HttpProbeAssertion::from_spec(&spec) {
+                Ok(assertion) => assertion,
                 Err(error) => {
                     return honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
-                        "invalid HTTP probe request: {error:#}"
+                        "invalid HTTP probe assertion: {error:#}"
                     ))
                     .into();
                 }
             };
+            let request =
+                match honk_outbound::urltest::health_http_probe_request(&spec.url, check_method) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        return honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
+                            "invalid HTTP probe request: {error:#}"
+                        ))
+                        .into();
+                    }
+                };
             let host = request
                 .uri()
                 .host()
@@ -218,17 +228,17 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
 
             let feedback = group_manager
                 .read()
-                .feedback_for_http_probe(
+                .feedback_for_http_probe_spec(
                     node.id,
                     http_probe_context(&request, addr),
-                    &check_url,
+                    &spec,
                     &default_probe_url,
                 )
                 .map(|feedback| feedback.with_probe_interval(probe_interval));
             let result = cancel
                 .run(runtime.scope_tasks(generation.scope_node_dials(
                     runtime.node.id,
-                    honk_outbound::urltest::measure_http_probe(
+                    honk_outbound::urltest::measure_http_probe_with_assertion(
                         &runtime,
                         entry.tcp.as_ref(),
                         &request,
@@ -237,6 +247,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         connect_timeout,
                         timeout,
                         feedback,
+                        assertion.as_ref(),
                     ),
                 )))
                 .await;
@@ -250,7 +261,13 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             {
                 None
             } else {
-                Some(honk_outbound::alive::HealthObservation::probe(
+                let error_code = match &result {
+                    Ok(_) => None,
+                    Err(error) => honk_outbound::urltest::assertion_failure(error)
+                        .map(|failure| failure.code)
+                        .or(Some("probe_failed")),
+                };
+                Some(honk_outbound::alive::HealthObservation::probe_with_error(
                     ProbeDomain::Tcp,
                     honk_outbound::alive::HealthMeasurement::HttpHeaders,
                     target_family(addr),
@@ -259,6 +276,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         |_| std::time::SystemTime::now(),
                         |sample| sample.observed_at,
                     ),
+                    error_code,
                 ))
             };
             close_ephemeral(ephemeral, &cancel).await;
@@ -269,7 +287,14 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection)
                             .into();
                     }
-                    honk_outbound::alive::HttpProbeResult::ExchangeFailure(format!("{error:#}"))
+                    if let Some(failure) = honk_outbound::urltest::assertion_failure(&error) {
+                        honk_outbound::alive::HttpProbeResult::AssertionFailure {
+                            code: failure.code,
+                            detail: failure.detail.clone(),
+                        }
+                    } else {
+                        honk_outbound::alive::HttpProbeResult::ExchangeFailure(format!("{error:#}"))
+                    }
                 }
             };
             honk_outbound::alive::HttpProbeOutcome {
@@ -277,6 +302,40 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 observation,
             }
         })
+    }
+}
+
+impl honk_outbound::alive::HttpProber for ProxyHttpProber {
+    fn probe_http(
+        &self,
+        node_id: uuid::Uuid,
+        addr: SocketAddr,
+        url: &str,
+        timeout: Duration,
+        cancel: honk_outbound::alive::ProbeCancellation,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = honk_outbound::alive::HttpProbeOutcome> + Send + 'static>,
+    > {
+        self.probe_http_spec_impl(
+            node_id,
+            addr,
+            honk_config::check::GroupCheckSpec::plain(url),
+            timeout,
+            cancel,
+        )
+    }
+
+    fn probe_http_spec(
+        &self,
+        node_id: uuid::Uuid,
+        addr: SocketAddr,
+        spec: &honk_config::check::GroupCheckSpec,
+        timeout: Duration,
+        cancel: honk_outbound::alive::ProbeCancellation,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = honk_outbound::alive::HttpProbeOutcome> + Send + 'static>,
+    > {
+        self.probe_http_spec_impl(node_id, addr, spec.clone(), timeout, cancel)
     }
 }
 

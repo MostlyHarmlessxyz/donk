@@ -485,6 +485,13 @@ impl GroupManager {
                     .first_leaf(group, &mut Vec::new(), 0, true, selector)
                     .is_some_and(|selected| selected.id == node.id) =>
             {
+                if let Some(spec) = group.check_spec().filter(|spec| spec.has_assertions())
+                    && self.alive_set.as_ref().is_some_and(|alive| {
+                        alive.is_assertion_excluded_for_spec(&node.name, &spec)
+                    })
+                {
+                    return None;
+                }
                 self.warn_selector_last_resort(group, &node.name, effects);
                 Some(*node)
             }
@@ -740,9 +747,93 @@ impl GroupManager {
         out
     }
 
-    /// Migrate exact choices, dropping removed members rather than retargeting a
-    /// same-named node. The control owner fences writes against this publication.
-    pub fn migrate_selector_choices_from(&self, old: &GroupManager) {
+    /// Describe an unusable policy plan without advancing its selection state.
+    pub fn group_degradation(
+        &self,
+        group_name: &str,
+        domain: ProbeDomain,
+        family: IpVersion,
+    ) -> Option<GroupDegradation<'_>> {
+        use honk_config::types::NodeProtocol;
+
+        let group = self.group(group_name)?;
+        let network = SelectionNetwork::from_probe_domain(domain);
+        let selected = self.selector_member(group, network);
+        let selected_member = selected.map(|member| member.tag());
+        if group.policy == GroupPolicy::Selector
+            && matches!(selected, Some(GroupMember::Node(node)) if node.protocol() == NodeProtocol::Block)
+        {
+            return None;
+        }
+
+        let (_, selected_leaf) = self.selection_path_for_network(group_name, network);
+        let plan = self.peek_selection_plan_for_domain(group_name, domain, family);
+        let (effective_leaf, degraded_reason) = match plan.nodes.as_slice() {
+            [] if selected.is_some()
+                && selected_leaf.is_some_and(|node| {
+                    !self.is_node_alive_for_domain(node.id, domain, family)
+                }) =>
+            {
+                (None, "selected_member_dead")
+            }
+            [] => (None, "no_healthy_candidate"),
+            [leaf] if leaf.protocol() == NodeProtocol::Block => {
+                (Some(leaf.name.as_str()), "fallback_to_block")
+            }
+            _ => return None,
+        };
+        Some(GroupDegradation {
+            effective_leaf,
+            degraded_reason,
+            selected_member,
+        })
+    }
+
+    /// Resolve a stored choice in the new group, preferring exact identity.
+    pub fn restore_selector_member(
+        &self,
+        group: &str,
+        member: &SelectorMember,
+        node_name: Option<&str>,
+    ) -> Option<SelectorMember> {
+        let group = self.selector_group(group).ok()?;
+        self.remap_selector_member(group, member, node_name)
+    }
+
+    fn remap_selector_member(
+        &self,
+        group: &Group,
+        member: &SelectorMember,
+        node_name: Option<&str>,
+    ) -> Option<SelectorMember> {
+        if self.member_by_identity(group, member).is_some() {
+            return Some(member.clone());
+        }
+        let SelectorMember::Node(_) = member else {
+            return None;
+        };
+        let name = node_name?;
+        let mut matches = group
+            .nodes
+            .iter()
+            .filter_map(|id| self.nodes.get(id))
+            .filter(|node| node.name == name);
+        let node = matches.next()?;
+        matches
+            .all(|other| other.id == node.id)
+            .then_some(SelectorMember::Node(node.id))
+    }
+
+    pub fn selector_member_node_name(&self, member: &SelectorMember) -> Option<&str> {
+        match member {
+            SelectorMember::Node(id) => self.nodes.get(id).map(|node| node.name.as_str()),
+            SelectorMember::Group(_) => None,
+        }
+    }
+
+    /// Compute mappings privately. The publisher can persist changes once
+    /// this manager has been admitted.
+    pub fn migrate_selector_choices_from(&self, old: &GroupManager) -> Vec<SelectorMigration> {
         let mut state = {
             let source = old.selector_choice.read();
             SelectorState {
@@ -751,21 +842,34 @@ impl GroupManager {
                 ..Default::default()
             }
         };
+        let mut migrations = Vec::new();
         state.choices.retain(|name, choices| {
-            let Ok(group) = self.selector_group(name) else {
-                return false;
-            };
-            for member in choices.iter_mut() {
-                if member
-                    .as_ref()
-                    .is_some_and(|member| self.member_by_identity(group, member).is_none())
-                {
-                    *member = None;
+            let group = self.selector_group(name).ok();
+            for (network, member) in [SelectionNetwork::Tcp, SelectionNetwork::Udp]
+                .into_iter()
+                .zip(choices.iter_mut())
+            {
+                if let Some(previous) = member {
+                    let old_name = old.selector_member_node_name(previous);
+                    let next = group
+                        .and_then(|group| self.remap_selector_member(group, previous, old_name));
+                    let new_name = next
+                        .as_ref()
+                        .and_then(|member| self.selector_member_node_name(member));
+                    if *member != next || old_name != new_name {
+                        migrations.push(SelectorMigration {
+                            group: name.clone(),
+                            network,
+                            member: next.clone(),
+                        });
+                        *member = next;
+                    }
                 }
             }
             choices.iter().any(Option::is_some)
         });
         self.selector_choice.write().replace(state);
+        migrations
     }
 }
 

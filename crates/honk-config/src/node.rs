@@ -1,7 +1,9 @@
 use std::borrow::Cow;
+use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Serialize};
 
+mod ech;
 mod headers;
 mod protocol;
 mod validation;
@@ -9,6 +11,9 @@ mod vless;
 mod wire;
 mod xhttp;
 
+pub use ech::{
+    MAX_ECH_CONFIG_BASE64_LEN, decode_and_validate_ech_config_list, validate_ech_config_list,
+};
 pub use protocol::*;
 pub(crate) use validation::bind_node_collection;
 pub use validation::{MAX_CHAIN_HOPS, validate_node_collection, validate_partial_node_collection};
@@ -139,10 +144,8 @@ impl Node {
     /// Later hops require this capability. Domain-based TLS ECH discovery
     /// needs a local DNS lookup, which the tunneled path refuses.
     pub fn supports_tunneled_dial(&self) -> bool {
-        if let Some(tls) = self.tls()
-            && tls.enabled
-            && tls.uses_ech_discovery()
-            && matches!(tls.effective_reality_public_key(), Ok(None))
+        if self.uses_tls()
+            && self.tls().is_some_and(TlsOptions::uses_ech_discovery)
             && ech_discovery_name(&self.tls_server_name()).is_some()
         {
             return false;
@@ -177,6 +180,7 @@ impl Node {
                     Ok(Some(true))
                 )
             }),
+            OutboundConfig::Vmess(config) => config.udp_enabled(),
             OutboundConfig::Vless(config) => {
                 config.multiplex == VlessMultiplex::Off
                     && config.udp_enabled()
@@ -195,22 +199,24 @@ impl Node {
         if let Some(sni) = self.tls().and_then(|tls| tls.sni.as_deref()) {
             return Cow::Borrowed(sni);
         }
-        if let Some(authority) = self
+        if let Some(host) = self
             .transport()
             .filter(|transport| transport.transport == "ws")
             .and_then(|transport| transport.ws_host.as_deref())
-            .and_then(|host| host.parse::<http::uri::Authority>().ok())
         {
-            // The TLS connector recognizes an IPv6 literal only without brackets.
-            return Cow::Owned(
-                authority
-                    .host()
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_owned(),
-            );
+            if host.parse::<Ipv6Addr>().is_ok() {
+                return Cow::Borrowed(host);
+            }
+            if let Ok(authority) = host.parse::<http::uri::Authority>() {
+                return Cow::Owned(authority.host().trim_matches(['[', ']']).to_owned());
+            }
         }
-        Cow::Borrowed(self.host())
+        let host = self.host();
+        let ipv6 = host
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+            .filter(|name| name.parse::<Ipv6Addr>().is_ok());
+        Cow::Borrowed(ipv6.unwrap_or(host))
     }
 
     pub fn is_xhttp(&self) -> bool {
@@ -401,6 +407,25 @@ impl Node {
         self.outbound.tls_mut()
     }
 
+    pub fn quic(&self) -> Option<&QuicOptions> {
+        self.outbound.quic()
+    }
+
+    pub fn quic_mut(&mut self) -> Option<&mut QuicOptions> {
+        self.outbound.quic_mut()
+    }
+
+    /// Whether this node runs an ordinary (non-REALITY) TLS or QUIC TLS handshake.
+    /// QUIC and AnyTLS always dial TLS even when `tls.enabled` is left `false`;
+    /// REALITY runs its own handshake and ignores ordinary TLS pins and ECH.
+    pub fn uses_tls(&self) -> bool {
+        self.quic().is_some()
+            || self.anytls().is_some()
+            || self.tls().is_some_and(|tls| {
+                tls.enabled && matches!(tls.effective_reality_public_key(), Ok(None))
+            })
+    }
+
     pub fn transport(&self) -> Option<&StreamTransportOptions> {
         self.outbound.transport()
     }
@@ -512,6 +537,16 @@ pub struct Group {
     pub exit: Option<String>,
     /// URL for health checks (overrides global tcp_check_url).
     pub check_url: Option<String>,
+    /// HTTP method for group `check_url` probes (overrides `global.tcp_check_http_method`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_http_method: Option<String>,
+    /// Expected HTTP status codes or inclusive ranges for group `check_url` probes (e.g. "200", "200-299").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_expect_status: Option<String>,
+    /// Reject group `check_url` probe responses whose `Location` header contains this substring
+    /// (ASCII case-insensitive).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_reject_location: Option<String>,
     /// Retained interval metadata; runtime checks use the global interval.
     pub check_interval: Option<u64>,
     /// Minimum latency difference (ms) before switching the URLTest selection.
@@ -547,6 +582,9 @@ impl Default for Group {
             final_outbound: None,
             exit: None,
             check_url: None,
+            check_http_method: None,
+            check_expect_status: None,
+            check_reject_location: None,
             check_interval: None,
             tolerance: default_tolerance(),
             idle_timeout: None,
@@ -618,6 +656,12 @@ impl<'de> Deserialize<'de> for Group {
             #[serde(default)]
             check_url: Option<String>,
             #[serde(default)]
+            check_http_method: Option<String>,
+            #[serde(default)]
+            check_expect_status: Option<String>,
+            #[serde(default)]
+            check_reject_location: Option<String>,
+            #[serde(default)]
             check_interval: Option<u64>,
             #[serde(default)]
             tolerance: Option<u64>,
@@ -641,6 +685,9 @@ impl<'de> Deserialize<'de> for Group {
             final_outbound: wire.final_outbound,
             exit: wire.exit,
             check_url: wire.check_url,
+            check_http_method: wire.check_http_method,
+            check_expect_status: wire.check_expect_status,
+            check_reject_location: wire.check_reject_location,
             check_interval: wire.check_interval,
             tolerance: wire.tolerance.unwrap_or_else(default_tolerance),
             idle_timeout: wire.idle_timeout,
@@ -658,6 +705,31 @@ impl<'de> Deserialize<'de> for Group {
 impl Group {
     pub(crate) const INVALID_ICON: &'static str =
         "icon must be an absolute http(s) URL or data URI of at most 2048 characters";
+    pub(crate) const INVALID_CHECK_METHOD: &'static str =
+        "check_http_method must be a valid HTTP method token (at most 16 bytes)";
+    pub(crate) const INVALID_CHECK_EXPECT_STATUS: &'static str =
+        "check_expect_status must be comma-separated HTTP status codes or ranges in 100..=599";
+    pub(crate) const INVALID_CHECK_REJECT_LOCATION: &'static str = "check_reject_location must be a non-empty string of at most 256 bytes without control characters";
+    pub(crate) const CHECK_OPTION_REQUIRES_URL: &'static str =
+        "group check option requires check_url to be set";
+
+    /// Effective custom HTTP check specification when `check_url` is configured.
+    pub fn check_spec(&self) -> Option<crate::check::GroupCheckSpec> {
+        let url = self.check_url.as_deref()?;
+        Some(crate::check::GroupCheckSpec {
+            url: url.to_owned(),
+            http_method: self
+                .check_http_method
+                .as_deref()
+                .and_then(|m| crate::check::normalize_http_check_method(m).ok()),
+            expect_status: self
+                .check_expect_status
+                .as_deref()
+                .and_then(|s| crate::check::StatusCodeSpec::parse(s).ok())
+                .map(|spec| spec.canonical()),
+            reject_location: self.check_reject_location.clone(),
+        })
+    }
 
     pub fn valid_icon(value: &str) -> bool {
         if value.chars().count() > 2048

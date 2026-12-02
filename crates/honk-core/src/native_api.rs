@@ -17,7 +17,6 @@ mod hashed_asset;
 pub(crate) mod logs;
 mod management;
 pub(crate) mod observation;
-pub(crate) mod offline;
 pub(crate) mod operations;
 mod pages;
 pub(crate) mod probes;
@@ -36,6 +35,8 @@ mod ui;
 pub use server::NativeServer;
 pub(crate) use startup::NativeRuntime;
 pub use types::{ApiError, ErrorCode};
+
+pub(crate) use crate::offline;
 
 use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, SocketAddr};

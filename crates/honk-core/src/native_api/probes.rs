@@ -34,7 +34,7 @@ use super::{
     ApiError, ErrorCode, NativeState, config,
     operations::{OperationKind, OperationResult, OperationStore, Reservation},
     parse_query,
-    security::{REQUESTS_PER_MINUTE, RequestRate},
+    security::{PROBE_REQUESTS_PER_MINUTE, RequestRate},
     timestamp,
     types::RequestId,
 };
@@ -52,7 +52,9 @@ const MAX_MEMBERS: usize = 64;
 const MAX_RESULTS: usize = 256;
 const MAX_ACTIVE: usize = 4;
 const MAX_QUEUED: usize = 16;
-const DEADLINE: Duration = Duration::from_secs(30);
+// Up to four attempts per member can share one AnyTLS ingress. Two lanes
+// taking 5s per attempt need 640s plus the 400ms stagger at MAX_RESULTS.
+const DEADLINE: Duration = Duration::from_secs(12 * 60);
 
 /// Operation error for an admitted job that ended before measurement.
 type Unmeasured = (&'static str, &'static str);
@@ -276,7 +278,7 @@ impl ProbeService {
         let (cancel, _) = watch::channel(false);
         Self {
             operations,
-            rate: RequestRate::new(),
+            rate: RequestRate::with_limit(PROBE_REQUESTS_PER_MINUTE),
             sender,
             receiver: Mutex::new(Some((receiver, command_receiver))),
             commands,
@@ -342,7 +344,7 @@ impl ProbeService {
         }
     }
     pub(crate) fn capability(&self) -> Value {
-        json!({"available": self.running(), "targets":["node","group"], "kinds":["tcp_connect","http","dns"], "transports":["tcp","udp"], "ip_versions":["ipv4","ipv6"], "limits":{"max_members_per_job":MAX_MEMBERS,"max_results_per_job":MAX_RESULTS,"max_active_jobs":MAX_ACTIVE,"max_queued_jobs":MAX_QUEUED,"max_concurrent_per_target":1,"job_timeout_ms":DEADLINE.as_millis(),"per_principal_requests_per_minute":REQUESTS_PER_MINUTE,"global_requests_per_minute":REQUESTS_PER_MINUTE}})
+        json!({"available": self.running(), "targets":["node","group"], "kinds":["tcp_connect","http","dns"], "transports":["tcp","udp"], "ip_versions":["ipv4","ipv6"], "limits":{"max_members_per_job":MAX_MEMBERS,"max_results_per_job":MAX_RESULTS,"max_active_jobs":MAX_ACTIVE,"max_queued_jobs":MAX_QUEUED,"max_concurrent_per_target":1,"job_timeout_ms":DEADLINE.as_millis(),"per_principal_requests_per_minute":PROBE_REQUESTS_PER_MINUTE,"global_requests_per_minute":PROBE_REQUESTS_PER_MINUTE}})
     }
     pub(crate) fn start(
         self: &Arc<Self>,

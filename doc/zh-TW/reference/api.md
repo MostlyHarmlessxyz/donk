@@ -50,7 +50,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | POST | `/api/v1/dns/query` | 明確的 DNS 診斷。 |
 | GET | `/api/v1/dns/cache`、`/api/v1/dns/log` | 精確快取快照與用戶端查詢歷史。 |
 | DELETE | `/api/v1/dns/cache/{entry_id}`、`/api/v1/dns/cache` | 刪除單一精確的快取 incarnation，或依完整名稱與可選 type 刪除。 |
-| POST | `/api/v1/dns/cache/flush` | 等待記憶體快取與已啟用的持久化快取確認失效；不清空網域名稱路由事實。 |
+| POST | `/api/v1/dns/cache/flush` | 等待記憶體快取與已啟用的持久化快取確認失效，並將網域上游 bootstrap 快取標為待重新整理；不清空網域名稱路由事實。 |
 | POST | `/api/v1/routing/trace` | 固定目前 generation 的離線路由模擬，只支援 `resolve=none`。 |
 | GET | `/api/v1/rules` | 回傳目前 generation 的完整規則字典、fallback 與可用的來源位置。 |
 | GET | `/api/v1/dns/rules` | 回傳目前 generation 的 DNS 請求規則與回應規則，每個清單以 fallback 結尾。 |
@@ -408,6 +408,8 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 容量不足時回傳 `503 snapshot_unavailable`，帶 `Retry-After`。無法識別的游標回傳 `410 snapshot_expired`；可識別但過濾器或 `limit` 不同的游標回傳 `400 invalid_request`。群組回傳摘要陣列。
 
 群組詳情含 `config_revision`，但不帶 `ETag`。`GET /groups/{groupId}/config` 回傳 `{policy, config}`，並以該修訂作為帶引號的 `ETag`。群組 ID 是行程生命週期內的隨機身分：同名 reload 或重排會保留 ID，刪除後重新新增會取得新 ID，重啟後則要重新發現。它不用位置 UUID，也不用名稱 hash。
+
+TCP/IPv4 選擇降級時，清單和詳情在 `runtime.x-honk` 中提供 `effective_leaf` 和 `degraded_reason`。降級至封鎖（`fallback_to_block`）時，實際葉節點為 `block`。無可用葉節點（`selected_member_dead` 或 `no_healthy_candidate`）時為 null。Clash 的 `/proxies` 在群組物件上提供相同欄位。主動選取 `block` 屬於原則行為。
 
 | 群組檢視 | 欄位 |
 | --- | --- |
@@ -854,14 +856,16 @@ HTTP `cold` 從撥號開始計時，包含適用的目標 TLS 交握，以及一
 | --- | --- |
 | 每項任務的成員 association | 64 |
 | 每項任務的結果行 | 256 |
-| 每項任務的並行測量 | 10 |
+| 按需探測的並行測量 | 共用 16 個名額 |
 | 使用中任務 | 4 |
 | 排隊任務 | 16 |
 | 每個目標的任務 | 1 |
-| 準備、排隊與測量 | 共用 30 秒期限 |
-| 每個資源的每分鐘請求數 | 唯一認證主體與全域各 30 次 |
+| 準備、排隊與測量 | 共用 12 分鐘期限 |
+| 每個資源的每分鐘請求數 | 唯一認證主體與全域各 6,657 次 |
 
-最終傳輸 owner 的清理即使超期，也要等到結束，因此一個操作的總耗時可能超過 30 秒。限流回傳 `429 rate_limited`；容量不足或 owner 不可用回傳 503，兩者都帶正數的 `Retry-After`。
+同一實體代理入口最多同時測量四次。AnyTLS 最多占用其中兩個名額，相鄰啟動至少間隔 400 毫秒。Native 的單次 5 秒逾時在獲准後開始。延遲依探測類型定義。
+
+最終傳輸 owner 的清理即使超期，也要等到結束，因此一個操作的總耗時可能超過 12 分鐘。限流回傳 `429 rate_limited`；容量不足或 owner 不可用回傳 503，兩者都帶正數的 `Retry-After`。
 
 即使已經有四個使用中任務，也會立刻回傳 202 與一個 `queued` 操作。
 
@@ -931,7 +935,7 @@ DNS 查詢、快取回應與 DNS 日誌分頁都會遮蔽用於顯示的 listene
 
 超出這份預算時回傳 `503 snapshot_unavailable`。游標無法識別時回傳 `410 snapshot_expired`；可識別但過濾器或 `limit` 不同的游標回傳 `400 invalid_request`。`entry_id` 標示精確的 incarnation，用舊 ID 刪不掉替代它的記錄。
 
-依 name 刪除可以跨精確 key 的各種變體，並用 type 限定範圍。刪除與 flush 與入庫發布序列化，會等已啟用的持久化確認失效；確認之後，舊的 foreground 或 refresh 不能把已刪的快取復活。flush 不清空 DNS 路由投影。
+依 name 刪除可以跨精確 key 的各種變體，並用 type 限定範圍。刪除與 flush 與入庫發布序列化，會等已啟用的持久化確認失效；確認之後，舊的 foreground 或 refresh 不能把已刪的快取復活。flush 還會將網域上游 bootstrap 快取標為待重新整理（保留 stale 回退），不清空 DNS 路由投影。
 
 DNS 查詢、快取與日誌的完整 JSON 回應上限都是 262144 位元組。快取與日誌分頁如果下一筆會超出上限，就提前結束並回傳 `next_cursor`，因此 `limit` 只是上限，不保證筆數。單筆記錄本身就超限時，會獨佔一頁完整回傳，不受這個上限約束。
 
@@ -1465,7 +1469,7 @@ Clash listener 允許任意 CORS 來源，沒有原生 API 那樣的 Host 與 Or
 | GET | `/logs` | 透過 WebSocket 或分塊 JSON 列推送 tracing 事件；所有訂閱者共用一個 256 槽位的廣播佇列，`?level=` 預設為 `info`。 |
 | GET | `/dns/query` | 經 honk DNS 解析 `?name=` 並回傳 DoH 風格 JSON；`?type=` 預設為 `A`。 |
 | POST | `/cache/fakeip/flush` | 相容性 no-op，回傳 204；沒有持久化 FakeIP 對映可清除。 |
-| POST | `/cache/dns/flush` | 清除存活 DNS 快取及其持久化 DNS 狀態。 |
+| POST | `/cache/dns/flush` | 清除存活 DNS 快取及其持久化 DNS 狀態，並將網域上游 bootstrap 快取標為待重新整理。 |
 | GET | `/providers/proxies` | 將非空群組暴露為 Clash proxy provider。每個 provider 是一個代理群組，不是訂閱；訂閱狀態見 [Provider 觀測與重新整理](#provider-觀測與重新整理)。 |
 | GET | `/providers/rules` | 回傳目前空樁文件 `{"providers":[]}`。 |
 | GET | `/ui`, `/ui/*` | 將 `/ui` 重新導向到 `/ui/`，並提供已設定的外部 UI 目錄。 |
@@ -1700,7 +1704,7 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 
 | 欄位 | 說明 |
 | --- | --- |
-| `socketAdmission.refused` | Endpoint 網路 bootstrap 需要兩個額度，而整個 DNS socket 分割區不足兩個時被拒絕的次數。 |
+| `socketAdmission.refused` | Endpoint 網路 bootstrap 所需額度（單族策略 1 個，雙棧策略 2 個）超過整個 DNS socket 分割區上限時被拒絕的次數。 |
 | `socketAdmission.timeouts` | 因 admission 期限耗盡而回傳的必要實體 socket admission 呼叫。 |
 | `proxyAdmission.timeouts` | 因 admission 期限耗盡而回傳的必要代理 stream 或非原始 packet 準備 admission 呼叫。 |
 | `pressure.retiredUdpPools` | 因壓力而選中退役的空閒 UDP socket pool，每個被摘除的 pool 只計一次。 |

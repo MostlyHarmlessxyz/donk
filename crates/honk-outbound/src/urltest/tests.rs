@@ -1002,3 +1002,265 @@ fn https_connector_tracks_tls_mode_and_reuses_shared_context() {
     let tls_again = build("tls");
     assert!(!tls_again.is_chrome() && tls_again.context_ptr() == tls.context_ptr());
 }
+
+#[tokio::test]
+async fn test_exchange_http1_assertion_rejects_cn_redirect_and_never_falls_back() {
+    let assertion = HttpProbeAssertion {
+        expect_status: Some(honk_config::check::StatusCodeSpec::parse("200").unwrap()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+
+    // 1. Round 1 (HEAD) returns 200; Round 2 (GET) returns 100 Continue + 302 with
+    // mixed-case Location header + OWS + non-UTF8 prefix around pref=hkredirect.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let n = server.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HEAD "));
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let n = server.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("GET "));
+        let mut resp = Vec::new();
+        resp.extend_from_slice(b"HTTP/1.1 100 Continue\r\nLocation: ignored-1xx\r\n\r\n");
+        resp.extend_from_slice(b"HTTP/1.1 302 Found\r\n");
+        resp.extend_from_slice(b"Location: https://example.com/first\r\n");
+        resp.extend_from_slice(
+            b"lOcAtIoN:\t https://www.google.com.hk/url?x=\xff&PREF=HKRedirect&q=1 \r\n",
+        );
+        resp.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+        server.write_all(&resp).await.unwrap();
+    });
+    let request = http_probe_request("http://www.google.com/", "GET").unwrap();
+    let err = exchange_http1_with_assertion(
+        &mut client,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    let failure = assertion_failure(&err).expect("typed assertion failure");
+    assert_eq!(failure.code, "location_rejected");
+
+    // 2. Round 1 (HEAD) returns 405 (valid 200..500 warm-up), Round 2 (GET) returns
+    // 302 without rejected Location -> fails with status_mismatch.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com/intl/zh-TW/\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let err = exchange_http1_with_assertion(
+        &mut client,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(assertion_failure(&err).unwrap().code, "status_mismatch");
+
+    // 3. Round 1 (HEAD) returns 200, then server closes before Round 2 (GET):
+    // when an assertion is active, must NOT fall back to Round 1 warm sample.
+    let addr = spawn_close_after_response_server().await;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let err = exchange_http1_with_assertion(
+        &mut stream,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .unwrap_err();
+    assert!(assertion_failure(&err).is_none());
+
+    // 4. Clean Round 2 (GET 200) passes without reading body.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = server.read(&mut buf).await.unwrap();
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    exchange_http1_with_assertion(
+        &mut client,
+        &request,
+        &None,
+        Duration::from_secs(2),
+        false,
+        Some(&assertion),
+    )
+    .await
+    .expect("clean GET 200 passes without body read");
+}
+
+#[tokio::test]
+async fn test_urltest_group_with_spec_enforces_method_and_assertions() {
+    use honk_config::check::GroupCheckSpec;
+    use tokio::io::AsyncBufReadExt;
+
+    async fn spawn_behavior_server(poisoned: bool) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        loop {
+                            let mut hdr = String::new();
+                            match reader.read_line(&mut hdr).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let response: &[u8] = if line.starts_with("HEAD ") {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                        } else if poisoned {
+                            b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com.hk/url?pref=hkredirect\r\nContent-Length: 0\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                        };
+                        if reader.get_mut().write_all(response).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[derive(Debug)]
+    struct NodeRoutedHandler {
+        clean_id: uuid::Uuid,
+        clean_addr: SocketAddr,
+        poisoned_addr: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl TcpOutbound for NodeRoutedHandler {
+        async fn dial(
+            &self,
+            node: &Node,
+            _target: SocketAddr,
+            domain: Option<&str>,
+            timeout: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            let dest = if node.id == self.clean_id {
+                self.clean_addr
+            } else {
+                self.poisoned_addr
+            };
+            let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(dest))
+                .await
+                .map_err(|_| anyhow!("connect timeout"))??;
+            Ok(ProxyStream {
+                stream: Box::new(stream),
+                target_addr: dest,
+                target_domain: domain.map(str::to_owned),
+            })
+        }
+    }
+
+    let clean_addr = spawn_behavior_server(false).await;
+    let poisoned_addr = spawn_behavior_server(true).await;
+
+    let clean = make_node("clean");
+    let poisoned = make_node("poisoned");
+    let mut registry = ProxyRegistry::new();
+    registry.register(crate::proxy::ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(NodeRoutedHandler {
+            clean_id: clean.id,
+            clean_addr,
+            poisoned_addr,
+        }),
+    ));
+    let registry = Arc::new(registry);
+    let alive_set = Arc::new(AliveDialerSet::new());
+    let members = vec![clean.clone(), poisoned.clone()];
+    for m in &members {
+        alive_set.register_node(m.id, m.name.clone(), Some(m.address.clone()));
+    }
+    let published = crate::runtime::OutboundRuntimeRegistry::build(&members)
+        .unwrap()
+        .into_shared();
+    let runtime = published.read().clone();
+    let manager = Arc::new(GroupManager::with_alive_set(
+        &[],
+        &members,
+        Some(Arc::clone(&alive_set)),
+    ));
+    let tickets: Vec<_> = members
+        .iter()
+        .map(|m| (m, alive_set.probe_ticket(m.id)))
+        .collect();
+
+    // Include a dae comma-separated literal fallback IP to prove literal parsing works too.
+    let spec = GroupCheckSpec {
+        url: format!("http://example.invalid:{}/,127.0.0.1", clean_addr.port()),
+        http_method: Some("GET".into()),
+        expect_status: Some("200".into()),
+        reject_location: Some("pref=hkredirect".into()),
+    };
+    let results = urltest_group_with_spec(
+        &tickets,
+        &runtime,
+        &published,
+        &registry,
+        &alive_set,
+        &spec,
+        "HEAD",
+        Duration::from_secs(2),
+        manager,
+        ProbeCancellation::default(),
+    )
+    .await;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "clean");
+    assert!(results[0].1.is_ok(), "clean node must pass spec delay");
+    assert_eq!(results[1].0, "poisoned");
+    let err = results[1]
+        .1
+        .as_ref()
+        .expect_err("poisoned node must fail spec delay");
+    assert_eq!(assertion_failure(err).unwrap().code, "location_rejected");
+    // Global health of poisoned node remains unaffected.
+    assert!(alive_set.is_alive_for(poisoned.id, ProbeDomain::Tcp, IpVersion::V4));
+}

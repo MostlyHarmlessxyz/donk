@@ -320,7 +320,14 @@ fn exact_selector_identity_survives_duplicate_tags_and_reload() {
         &[subgroup.clone(), parent.clone()],
         &[first.clone(), renamed, leaf.clone()],
     );
-    replacement.migrate_selector_choices_from(&manager);
+    let migrations = replacement.migrate_selector_choices_from(&manager);
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations[0].network, SelectionNetwork::Tcp);
+    assert_eq!(migrations[0].member, Some(SelectorMember::Node(second.id)));
+    assert_eq!(
+        replacement.selector_member_node_name(migrations[0].member.as_ref().unwrap()),
+        Some("renamed")
+    );
     assert_eq!(
         replacement.select_node("parent").map(|node| node.id),
         Some(second.id)
@@ -594,4 +601,41 @@ fn pinned_urltest_retry_never_reaches_an_unchosen_sibling() {
         .unwrap()
         .run_callbacks();
     assert_eq!(retry(), [a.id, b.id]);
+}
+
+#[test]
+fn selector_migration_requires_unique_direct_name_after_id_changes() {
+    let existing = make_node(nid("existing"), "first");
+    let prior = make_node(nid("previous"), "retained");
+    let next = make_node(nid("next"), "retained");
+    let duplicate = make_node(nid("duplicate"), "retained");
+    let group = make_group("g", GroupPolicy::Selector, vec![existing.id, prior.id]);
+    let old = GroupManager::new(&[group], &[existing.clone(), prior.clone()]);
+    old.set_selector_choice("g", "retained", SelectorNetworks::Tcp)
+        .unwrap();
+    let nodes = [existing.clone(), next.clone(), duplicate.clone()];
+    for (ids, expected) in [
+        (
+            vec![existing.id, next.id],
+            Some(SelectorMember::Node(next.id)),
+        ),
+        (vec![existing.id, next.id, duplicate.id], None),
+        (vec![existing.id], None),
+    ] {
+        let group = make_group("g", GroupPolicy::Selector, ids);
+        let manager = GroupManager::new(&[group], &nodes);
+        let migrated = manager.migrate_selector_choices_from(&old);
+        assert_eq!(
+            manager
+                .get_selector_choice("g", SelectionNetwork::Tcp)
+                .as_deref(),
+            expected.as_ref().map(|_| "retained")
+        );
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].member, expected);
+        assert_eq!(
+            manager.get_selector_choice("g", SelectionNetwork::Udp),
+            None
+        );
+    }
 }

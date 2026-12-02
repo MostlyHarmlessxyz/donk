@@ -74,7 +74,6 @@ impl GeoRequirements {
     }
 }
 
-#[cfg(feature = "native-api")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GeoAssetSnapshot {
     pub(crate) kind: &'static str,
@@ -143,7 +142,6 @@ impl GeoSource {
         self
     }
 
-    #[cfg(feature = "native-api")]
     fn snapshot(&self, kind: &'static str) -> Option<GeoAssetSnapshot> {
         use std::fmt::Write as _;
         let Self::Present {
@@ -212,7 +210,6 @@ impl GeoSourceSet {
         Ok(sources)
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn capture_for_admission(
         requirements: &GeoRequirements,
         data_dir: &std::path::Path,
@@ -297,7 +294,6 @@ impl GeoSourceSet {
         Ok(())
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn validate(&self, requirements: &GeoRequirements) -> std::io::Result<()> {
         let invalid = |_| std::io::Error::from(std::io::ErrorKind::InvalidData);
         if !requirements.geosite_codes.is_empty() {
@@ -311,7 +307,6 @@ impl GeoSourceSet {
         Ok(())
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn snapshots(&self, requirements: &GeoRequirements) -> Vec<GeoAssetSnapshot> {
         [
             (

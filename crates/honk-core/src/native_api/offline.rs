@@ -1,5 +1,6 @@
 //! Offline admission consumes captured bytes; it never starts runtime owners.
 
+#[path = "offline/admission.rs"]
 mod admission;
 
 use std::fs::{self, File};
@@ -21,12 +22,14 @@ use crate::dns::forwarder::HostsSourceSet;
 use crate::dns::policy::PolicyId;
 use crate::dns::routing::DnsRouter;
 use crate::routing::{GeoRequirements, GeoSourceSet, Router};
+#[cfg(feature = "native-api")]
 use crate::subscription::{StoredBodies, parse_subscription_body_with_diagnostics};
 
 /// Upper bound for one standard asset read during offline validation. A
 /// `geoip.dat` is tens of megabytes; this only guards against a runaway file.
 pub(crate) const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
 
+#[cfg_attr(not(feature = "native-api"), allow(dead_code))]
 pub(crate) struct ValidatedConfig {
     pub(crate) config: Config,
     pub(crate) sources: Vec<SourceSnapshot>,
@@ -48,6 +51,7 @@ pub(crate) struct CapturedConfig {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "native-api")]
 pub(crate) fn capture_for_coordinator(
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
@@ -66,13 +70,14 @@ pub(crate) fn capture_for_coordinator(
         limits,
         diagnostics,
         geo,
-        deferred,
+        Some(deferred),
         &[],
     );
     finish_attempt(result, diagnostics)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "native-api")]
 pub(crate) fn validate_for_coordinator(
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
@@ -92,14 +97,41 @@ pub(crate) fn validate_for_coordinator(
         limits,
         diagnostics,
         geo,
-        deferred,
+        Some(deferred),
         submitted,
     )
     .and_then(CapturedConfig::validate);
     finish_attempt(result, diagnostics)
 }
 
-#[cfg(test)]
+pub(crate) fn validate_file(
+    path: &Path,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<(), DetailedConfigError> {
+    let limits = SourceLimits::DEFAULT;
+    let loaded =
+        Config::from_dae_file_with_sources(path, &Default::default(), limits, diagnostics)?;
+    let requested = loaded.config.clone();
+    let entry_dir = loaded.sources[0].path.parent().map(Path::to_path_buf);
+    let result = capture_inner(
+        loaded,
+        entry_dir.as_deref(),
+        &requested,
+        Path::new(&requested.global.data_dir),
+        limits,
+        diagnostics,
+        None,
+        // Only the coordinator can validate against the runtime subscription snapshot.
+        #[cfg(feature = "native-api")]
+        None,
+        &[],
+    )
+    .and_then(CapturedConfig::validate)
+    .map(|_| ());
+    finish_attempt(result, diagnostics)
+}
+
+#[cfg(all(feature = "native-api", test))]
 pub(crate) fn validate_with_data_dir(
     loaded: LoadedConfig,
     active: &Config,
@@ -120,7 +152,7 @@ pub(crate) fn validate_with_data_dir(
         limits,
         diagnostics,
         None,
-        &[],
+        Some(&[]),
         &[],
     )
     .and_then(CapturedConfig::validate);
@@ -136,7 +168,9 @@ fn capture_inner(
     limits: SourceLimits,
     diagnostics: &mut Vec<DetailedDiagnostic>,
     geo_override: Option<&GeoSourceSet>,
-    deferred: &[honk_config::subscription::Subscription],
+    #[cfg(feature = "native-api")] cached_subscriptions: Option<
+        &[honk_config::subscription::Subscription],
+    >,
     submitted: &[(PathBuf, Arc<str>)],
 ) -> Result<CapturedConfig, DetailedConfigError> {
     let LoadedConfig {
@@ -179,6 +213,136 @@ fn capture_inner(
     })?;
     config.ensure_builtin_nodes();
 
+    #[cfg(feature = "native-api")]
+    let use_runtime_cache = if let Some(deferred) = cached_subscriptions {
+        capture_cached_subscriptions(
+            &mut config,
+            &sources,
+            &mut capture,
+            active,
+            deferred,
+            diagnostics,
+        )?;
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "native-api"))]
+    let use_runtime_cache = false;
+    if !use_runtime_cache {
+        for (index, subscription) in config
+            .subscriptions
+            .iter()
+            .enumerate()
+            .filter(|(_, sub)| sub.enabled)
+        {
+            warn_unfetched(
+                declaring_source(&sources, subscription).unwrap_or(source),
+                index,
+                "subscription contents are unavailable to standalone validation",
+                diagnostics,
+            );
+        }
+    }
+    crate::subscription::compile_imported_dns_for_sources(&mut config, |subscription| {
+        declaring_source(&sources, subscription)
+            .unwrap_or(source)
+            .clone()
+    })?;
+    let config = config
+        .assemble(honk_config::parser::resolve_group_filters)
+        .map_err(|mut error| {
+            error.diagnostic.source = source.clone();
+            error
+        })?;
+
+    let dns_requirements = DnsRouter::geo_requirements(&config.dns);
+    let requirements = GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
+    let data_dir = capture.data_dir.clone();
+    let geo = match geo_override {
+        Some(geo) => geo.clone(),
+        None => GeoSourceSet::capture_for_admission(&requirements, &data_dir, |kind, path| {
+            capture.path(path, true, DependencyReader::Geo(kind))
+        })
+        .map_err(|cause| dependency_error(source, "routing", cause))?,
+    };
+    let mut dependencies = if geo_override.is_some() {
+        geo_dependencies(&geo, &requirements)
+            .map_err(|cause| dependency_error(source, "routing", cause))?
+    } else {
+        Vec::new()
+    };
+    let mut host_index = 0;
+    let hosts = HostsSourceSet::load_captured(&config.dns, |path| {
+        let reader = DependencyReader::Hosts(host_index, path.to_owned());
+        host_index += 1;
+        capture.text(path, reader)
+    })
+    .map_err(|cause| dependency_error(source, "dns", cause))?;
+    let mut ech_paths = Vec::new();
+    for node in &config.nodes {
+        if node.uses_tls() {
+            honk_outbound::tls::validate_connector_config_with_ech_reader(node, |path| {
+                let reader = DependencyReader::Ech(ech_paths.len(), path.to_owned());
+                ech_paths.push(path.to_owned());
+                capture.text(path, reader).map_err(anyhow::Error::new)
+            })
+            .map_err(|cause| {
+                if let Some(io) = cause
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<io::Error>())
+                {
+                    dependency_error(source, "node", io::Error::from(io.kind()))
+                } else {
+                    error(
+                        source,
+                        "node",
+                        "invalid-tls-config",
+                        "TLS configuration is invalid",
+                    )
+                }
+            })?;
+        }
+    }
+    dependencies.extend(capture.files.into_iter().map(|(snapshot, _)| snapshot));
+    dependencies.sort_unstable();
+    Ok(CapturedConfig {
+        config,
+        sources,
+        geo,
+        retain_geo: geo_override.is_some(),
+        hosts,
+        ech_paths,
+        dependencies,
+        dependency_root: dependency_root.map(Path::to_path_buf),
+    })
+}
+
+fn warn_unfetched(
+    source: &SourceRef,
+    index: usize,
+    message: &'static str,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) {
+    diagnostics.push(DetailedDiagnostic::warning(
+        "subscription-not-fetched",
+        source.clone(),
+        SettingPath::new("subscription").index(index + 1),
+        SafeValue::Redacted,
+        message,
+    ));
+}
+
+#[cfg(feature = "native-api")]
+fn capture_cached_subscriptions(
+    config: &mut Config,
+    sources: &[SourceSnapshot],
+    capture: &mut Capture,
+    active: &Config,
+    deferred: &[honk_config::subscription::Subscription],
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<(), DetailedConfigError> {
+    let source = &sources[0].source;
     if config.subscriptions.iter().any(|sub| sub.enabled) {
         // No state db yet means no subscription has ever been fetched on this host.
         let store = StoredBodies::open(&capture.data_dir)
@@ -190,7 +354,7 @@ fn capture_inner(
             .enumerate()
             .filter(|(_, sub)| sub.enabled)
         {
-            let declared = declaring_source(&sources, subscription).unwrap_or(source);
+            let declared = declaring_source(sources, subscription).unwrap_or(source);
             let rebased_from_active = active
                 .subscriptions
                 .iter()
@@ -219,13 +383,12 @@ fn capture_inner(
             // fills it in after the first fetch; offline admission mirrors that
             // instead of refusing the configuration that would add it.
             let Some(body) = cached else {
-                diagnostics.push(DetailedDiagnostic::warning(
-                    "subscription-not-fetched",
-                    declared.clone(),
-                    SettingPath::new("subscription").index(index + 1),
-                    SafeValue::Redacted,
+                warn_unfetched(
+                    declared,
+                    index,
                     "subscription has not been fetched yet; its nodes join after the first fetch",
-                ));
+                    diagnostics,
+                );
                 continue;
             };
             let (label, length) = (body.label.clone(), body.length);
@@ -276,85 +439,12 @@ fn capture_inner(
         }
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
-    let retained = crate::control::reload::rebase_subscription_nodes(active, &mut config);
-    prune_cached_subscription_conflicts(&mut config, &retained);
-    crate::subscription::compile_imported_dns_for_sources(&mut config, |subscription| {
-        declaring_source(&sources, subscription)
-            .unwrap_or(source)
-            .clone()
-    })?;
-    let config = config
-        .assemble(honk_config::parser::resolve_group_filters)
-        .map_err(|mut error| {
-            error.diagnostic.source = source.clone();
-            error
-        })?;
-
-    let dns_requirements = DnsRouter::geo_requirements(&config.dns);
-    let requirements = GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
-    let data_dir = capture.data_dir.clone();
-    let geo = match geo_override {
-        Some(geo) => geo.clone(),
-        None => GeoSourceSet::capture_for_admission(&requirements, &data_dir, |kind, path| {
-            capture.path(path, true, DependencyReader::Geo(kind))
-        })
-        .map_err(|cause| dependency_error(source, "routing", cause))?,
-    };
-    let mut dependencies = if geo_override.is_some() {
-        geo_dependencies(&geo, &requirements)
-            .map_err(|cause| dependency_error(source, "routing", cause))?
-    } else {
-        Vec::new()
-    };
-    let mut host_index = 0;
-    let hosts = HostsSourceSet::load_captured(&config.dns, |path| {
-        let reader = DependencyReader::Hosts(host_index, path.to_owned());
-        host_index += 1;
-        capture.text(path, reader)
-    })
-    .map_err(|cause| dependency_error(source, "dns", cause))?;
-    let mut ech_paths = Vec::new();
-    for node in &config.nodes {
-        if node
-            .tls()
-            .is_some_and(|tls| tls.enabled || !tls.alpn.is_empty())
-        {
-            honk_outbound::tls::validate_connector_config_with_ech_reader(node, |path| {
-                let reader = DependencyReader::Ech(ech_paths.len(), path.to_owned());
-                ech_paths.push(path.to_owned());
-                capture.text(path, reader).map_err(anyhow::Error::new)
-            })
-            .map_err(|cause| {
-                if let Some(io) = cause
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<io::Error>())
-                {
-                    dependency_error(source, "node", io::Error::from(io.kind()))
-                } else {
-                    error(
-                        source,
-                        "node",
-                        "invalid-tls-config",
-                        "TLS configuration is invalid",
-                    )
-                }
-            })?;
-        }
-    }
-    dependencies.extend(capture.files.into_iter().map(|(snapshot, _)| snapshot));
-    dependencies.sort_unstable();
-    Ok(CapturedConfig {
-        config,
-        sources,
-        geo,
-        retain_geo: geo_override.is_some(),
-        hosts,
-        ech_paths,
-        dependencies,
-        dependency_root: dependency_root.map(Path::to_path_buf),
-    })
+    let retained = crate::control::reload::rebase_subscription_nodes(active, config);
+    prune_cached_subscription_conflicts(config, &retained);
+    Ok(())
 }
 
+#[cfg(feature = "native-api")]
 fn prune_cached_subscription_conflicts(
     config: &mut Config,
     retained: &std::collections::HashSet<uuid::Uuid>,
@@ -589,12 +679,16 @@ impl Capture {
             .hosts
             .iter()
             .map(String::as_str)
-            .chain(
-                active
-                    .nodes
-                    .iter()
-                    .filter_map(|node| node.tls()?.ech_config_path.as_deref()),
-            )
+            .chain(active.nodes.iter().filter_map(|node| {
+                if !node.uses_tls() {
+                    return None;
+                }
+                let tls = node.tls()?;
+                if tls.ech_config.is_some() {
+                    return None;
+                }
+                tls.ech_config_path.as_deref()
+            }))
             .chain(std::iter::once(honk_config::dns::SYSTEM_HOSTS_PATH))
             .filter_map(|path| {
                 fs::canonicalize(honk_config::paths::resolve_dependency_path_from(
@@ -666,6 +760,7 @@ impl Capture {
 
     /// A trusted source body of `length` bytes in the state db, named by
     /// `label`; it takes the same budget as a file, checked before `read`.
+    #[cfg(feature = "native-api")]
     pub(crate) fn stored(
         &mut self,
         label: PathBuf,
@@ -736,5 +831,10 @@ impl Capture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "native-api", test))]
+#[path = "offline/ech_tests.rs"]
+mod ech_tests;
+
+#[cfg(all(feature = "native-api", test))]
+#[path = "offline/tests.rs"]
 mod tests;

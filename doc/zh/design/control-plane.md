@@ -148,7 +148,7 @@ identity、规范化 client、协议/UDP path，以及 `ActualPeer` 或
 会合并 kernel/NFQUEUE 的 flow ownership：每个规范 endpoint 仍保有独立的 decision
 token、generation、terminal transition 和五元组 retirement fence。
 
-关闭 `rprx` 时，共用的 source admission 和 shutdown join 仍然启用，只有 VLESS 分
+关闭 `rprx` 时，共用的 source admission 和 shutdown join 仍然启用，只有 VLESS 和 VMess 分
 支受 feature gate 限制。Hy2/TUIC 经有界重组保留真实来源；它们的 QUIC send guard
 在 source gate admission 之后开始，并由 driver 保留到最终 I/O 结果分类完成。
 
@@ -191,7 +191,7 @@ NFQUEUE 入口由 `PendingUdpVerdicts` 持有 token/generation、phase、FIFO ve
 | 已接受 TCP 流 | 16,384 | 每个 6 = 98,304 |
 | 保留 TCP pool | 2048 | 每个 1 = 2048 |
 | 临时出站 dial | 1024 | 每个 1 = 1024 |
-| DNS 自有 socket | 256 | 每 socket 一个额度；endpoint 网络 bootstrap 预留两个，原始代理节点的 resolver socket 不计入，见 [DNS admission](./dns.md#解析管线) |
+| DNS 自有 socket | 256 | 每 socket 1 个额度；endpoint 网络 bootstrap 按单族或双栈预留 1 或 2 个额度，原始代理节点的 resolver socket 不计入，见 [DNS admission](./dns.md#解析管线) |
 | VLESS 物理 carrier | 8192 | 每个 1 = 8192 |
 | UDP endpoint | 32,768 | 每个 10 = 327,680 |
 | **合计** |  | **437,760** |

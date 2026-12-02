@@ -1,4 +1,4 @@
-use honk_config::subscription::dns::SubscriptionDns;
+use honk_config::subscription::dns::{SubscriptionDns, SubscriptionHostTarget};
 
 fn parse(text: &str) -> Option<SubscriptionDns> {
     SubscriptionDns::parse(&serde_yaml::from_str(text).unwrap()).unwrap()
@@ -308,6 +308,138 @@ fn canonical_authority_and_doh_root_paths_match_runtime_endpoint_grammar() {
                 .starts_with("subscriptions[1].dns"),
             "unexpected setting '{}' for {bad}",
             err.diagnostic.setting
+        );
+    }
+}
+
+#[test]
+fn self_listen_proxy_server_nameserver_falls_back_to_ordinary_branch() {
+    let mesl_like = parse(
+        "listen: '0.0.0.0:7874'\n\
+         default-nameserver: [223.5.5.5, 119.29.29.29]\n\
+         nameserver: ['https://zone.rlose.com:39933/api-query', 'https://radar.rlose.com/api-query']\n\
+         proxy-server-nameserver: ['udp://127.0.0.1:7874']\n",
+    )
+    .unwrap();
+    assert_eq!(
+        mesl_like
+            .nameservers
+            .iter()
+            .map(|u| u.address.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "zone.rlose.com:39933/api-query",
+            "radar.rlose.com/api-query"
+        ]
+    );
+
+    let ipv6_and_localhost = parse(
+        "listen: '[::]:1053'\n\
+         nameserver: ['https://dns.example/dns-query']\n\
+         proxy-server-nameserver: ['tcp://[::1]:1053', 'udp://localhost:1053']\n",
+    )
+    .unwrap();
+    assert_eq!(
+        ipv6_and_localhost.nameservers[0].address,
+        "dns.example/dns-query"
+    );
+
+    let mixed_proxy = parse(
+        "listen: ':7874'\n\
+         nameserver: ['https://ordinary.example/dns-query']\n\
+         proxy-server-nameserver: ['udp://127.0.0.1:7874', 'https://proxy.example/dns-query']\n",
+    )
+    .unwrap();
+    assert_eq!(mixed_proxy.nameservers.len(), 1);
+    assert_eq!(
+        mixed_proxy.nameservers[0].address,
+        "proxy.example/dns-query"
+    );
+
+    let self_listen_with_policy = parse(
+        "listen: '127.0.0.1:7874'\n\
+         nameserver: ['https://ordinary.example/dns-query']\n\
+         proxy-server-nameserver: ['udp://127.0.0.1:7874']\n\
+         proxy-server-nameserver-policy:\n  '+.node.test': ['https://special.example/dns-query']\n",
+    )
+    .unwrap();
+    assert_eq!(
+        self_listen_with_policy.select("other.test").unwrap()[0].address,
+        "ordinary.example/dns-query"
+    );
+    assert_eq!(
+        self_listen_with_policy.select("a.node.test").unwrap()[0].address,
+        "special.example/dns-query"
+    );
+
+    // Without a matching `dns.listen`, loopback upstreams (including test fixtures) are kept.
+    let unrelated_loopback = parse(
+        "listen: '0.0.0.0:9999'\n\
+         nameserver: ['https://ordinary.example/dns-query']\n\
+         proxy-server-nameserver: ['udp://127.0.0.1:7874']\n",
+    )
+    .unwrap();
+    assert_eq!(unrelated_loopback.nameservers[0].address, "127.0.0.1:7874");
+}
+
+#[test]
+fn imported_hosts_resolve_aliases_addresses_and_reject_loops() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let dns = parse(
+        "use-hosts: true\nhosts:\n  'a.node.test': 'hop1.dirvt.test'\n  'hop1.dirvt.test': 'hop2.dirvt.test'\n  '+.wild.test': 'wild-target.test'\n  'ip.node.test': '192.0.2.10, 192.0.2.10, 2001:db8::10'\n  'list.node.test': ['198.51.100.1', '198.51.100.2']\n",
+    )
+    .unwrap();
+    assert_eq!(
+        dns.resolve_host("A.NODE.TEST."),
+        Some(SubscriptionHostTarget::Alias("hop2.dirvt.test".into()))
+    );
+    assert_eq!(
+        dns.resolve_host("sub.wild.test"),
+        Some(SubscriptionHostTarget::Alias("wild-target.test".into()))
+    );
+    assert_eq!(
+        dns.resolve_host("ip.node.test"),
+        Some(SubscriptionHostTarget::Addresses(vec![
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V6("2001:db8::10".parse::<Ipv6Addr>().unwrap()),
+        ]))
+    );
+    assert_eq!(
+        dns.resolve_host("list.node.test"),
+        Some(SubscriptionHostTarget::Addresses(vec![
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+        ]))
+    );
+    assert!(dns.resolve_host("unmatched.test").is_none());
+
+    assert!(parse("use-hosts: false\nhosts:\n  'a.node.test': 'broken_secret_host!'\n").is_none());
+
+    for bad in [
+        "use-hosts: 'yes'\nhosts: { 'a.test': '192.0.2.1' }",
+        "hosts: ['192.0.2.1']",
+        "hosts: { 'a.test': '' }",
+        "hosts: { 'a.test': [] }",
+        "hosts: { 'a.test': 'a.test' }",
+        "hosts: { 'a.test': 'b.test', 'b.test': 'a.test' }",
+        "hosts: { 'h0.test': 'h1.test', 'h1.test': 'h2.test', 'h2.test': 'h3.test', 'h3.test': 'h4.test', 'h4.test': 'h5.test', 'h5.test': 'h6.test', 'h6.test': 'h7.test', 'h7.test': 'h8.test', 'h8.test': 'h9.test' }",
+        "hosts: { 'secret.host.test': 'bad..alias' }",
+    ] {
+        let value: serde_yaml::Value = serde_yaml::from_str(bad).unwrap();
+        let err = SubscriptionDns::parse_indexed(1, &value).unwrap_err();
+        let rendered = format!("{err} {:?}", err.diagnostic);
+        assert!(
+            err.diagnostic
+                .setting
+                .to_string()
+                .starts_with("subscriptions[1].dns"),
+            "unexpected setting '{}' for {bad}",
+            err.diagnostic.setting
+        );
+        assert!(
+            !rendered.contains("secret.host.test"),
+            "diagnostic leaked host: {rendered}"
         );
     }
 }
