@@ -589,10 +589,10 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install -y cmake libclang-dev
       # The shipping profile (opt-level s, fat LTO): the smoke measures the
       # binary users run, and every code PR now proves that profile builds.
-      - run: cargo build --release -p honk-core --bin honk-core
+      - run: cargo build --release -p honk-core --bin donk
       - name: Run DNS smoke
         env:
-          HONK_CORE_BIN: target/release/honk-core
+          HONK_CORE_BIN: target/release/donk
           HONK_SMOKE_REPORT: target/ci-report/dns-smoke.json
         run: |
           set -euo pipefail
@@ -602,7 +602,7 @@ jobs:
         if: always()
         env:
           CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
-          HONK_CORE_BIN: target/release/honk-core
+          HONK_CORE_BIN: target/release/donk
           JOB_STATUS: ${{ job.status }}
           MEASURED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TOOLCHAIN: ${{ steps.toolchain.outputs.stable }}
