@@ -850,14 +850,13 @@ impl GroupManager {
                 .zip(choices.iter_mut())
             {
                 if let Some(previous) = member {
-                    let next = group.and_then(|group| {
-                        self.remap_selector_member(
-                            group,
-                            previous,
-                            old.selector_member_node_name(previous),
-                        )
-                    });
-                    if *member != next {
+                    let old_name = old.selector_member_node_name(previous);
+                    let next = group
+                        .and_then(|group| self.remap_selector_member(group, previous, old_name));
+                    let new_name = next
+                        .as_ref()
+                        .and_then(|member| self.selector_member_node_name(member));
+                    if *member != next || old_name != new_name {
                         migrations.push(SelectorMigration {
                             group: name.clone(),
                             network,

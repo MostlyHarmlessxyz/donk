@@ -320,7 +320,14 @@ fn exact_selector_identity_survives_duplicate_tags_and_reload() {
         &[subgroup.clone(), parent.clone()],
         &[first.clone(), renamed, leaf.clone()],
     );
-    replacement.migrate_selector_choices_from(&manager);
+    let migrations = replacement.migrate_selector_choices_from(&manager);
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations[0].network, SelectionNetwork::Tcp);
+    assert_eq!(migrations[0].member, Some(SelectorMember::Node(second.id)));
+    assert_eq!(
+        replacement.selector_member_node_name(migrations[0].member.as_ref().unwrap()),
+        Some("renamed")
+    );
     assert_eq!(
         replacement.select_node("parent").map(|node| node.id),
         Some(second.id)

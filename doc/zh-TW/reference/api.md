@@ -409,7 +409,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 群組詳情含 `config_revision`，但不帶 `ETag`。`GET /groups/{groupId}/config` 回傳 `{policy, config}`，並以該修訂作為帶引號的 `ETag`。群組 ID 是行程生命週期內的隨機身分：同名 reload 或重排會保留 ID，刪除後重新新增會取得新 ID，重啟後則要重新發現。它不用位置 UUID，也不用名稱 hash。
 
-TCP/IPv4 選擇降級時，清單和詳情在 `runtime.x-honk` 中提供 `effective_leaf` 和 `degraded_reason`。降級至封鎖（`fallback_to_block`）時，實際葉節點為 `block`；無可用葉節點（`selected_member_dead` 或 `no_healthy_candidate`）時為 null。Clash 的 `/proxies` 在群組物件上提供相同欄位。主動選取 `block` 屬於原則行為。
+TCP/IPv4 選擇降級時，清單和詳情在 `runtime.x-honk` 中提供 `effective_leaf` 和 `degraded_reason`。降級至封鎖（`fallback_to_block`）時，實際葉節點為 `block`。無可用葉節點（`selected_member_dead` 或 `no_healthy_candidate`）時為 null。Clash 的 `/proxies` 在群組物件上提供相同欄位。主動選取 `block` 屬於原則行為。
 
 | 群組檢視 | 欄位 |
 | --- | --- |

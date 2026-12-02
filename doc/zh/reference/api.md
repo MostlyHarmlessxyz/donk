@@ -409,7 +409,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 组详情含 `config_revision`，但不带 `ETag`。`GET /groups/{groupId}/config` 返回 `{policy, config}`，并以该修订作为带引号的 `ETag`。组 ID 是进程生命周期内的随机身份：同名 reload 或重排会保留 ID，删除后重新添加会获得新 ID，重启后则要重新发现。它不用位置 UUID，也不用名称 hash。
 
-TCP/IPv4 选择降级时，列表和详情在 `runtime.x-honk` 中提供 `effective_leaf` 和 `degraded_reason`。降级至拦截（`fallback_to_block`）时，实际叶节点为 `block`；无可用叶节点（`selected_member_dead` 或 `no_healthy_candidate`）时为 null。Clash 的 `/proxies` 在组对象上提供相同字段。主动选中 `block` 属于策略行为。
+TCP/IPv4 选择降级时，列表和详情在 `runtime.x-honk` 中提供 `effective_leaf` 和 `degraded_reason`。降级至拦截（`fallback_to_block`）时，实际叶节点为 `block`。无可用叶节点（`selected_member_dead` 或 `no_healthy_candidate`）时为 null。Clash 的 `/proxies` 在组对象上提供相同字段。主动选中 `block` 属于策略行为。
 
 | 组视图 | 字段 |
 | --- | --- |
