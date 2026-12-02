@@ -66,13 +66,21 @@ async fn local_answers_bypass_network_admission_even_after_its_deadline() {
     #[cfg(feature = "owned-tasks")]
     {
         let registry = crate::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
+        let host = "pinned.invalid";
         let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
-        let fut = resolve_records_with_admission(None, "pinned.invalid", fam, now, refuse);
-        let resolved = registry
-            .scope_pinned_dials("pinned.invalid", address, fut)
-            .await
-            .unwrap();
-        assert_eq!(resolved.ips, vec![address]);
+        registry
+            .scope_pinned_dials(host, address, async {
+                let resolved = resolve_with_inner(None, host, fam, Some(now), true, refuse)
+                    .await
+                    .unwrap();
+                assert_eq!(resolved.ips, [address]);
+
+                let upstream_error = resolve_records_with_admission(None, host, fam, now, refuse)
+                    .await
+                    .unwrap_err();
+                assert_eq!(upstream_error.kind(), io::ErrorKind::TimedOut);
+            })
+            .await;
     }
 }
 
