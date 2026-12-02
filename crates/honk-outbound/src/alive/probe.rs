@@ -852,6 +852,17 @@ impl AliveDialerSet {
         timeout: Duration,
         registration: Option<Arc<RegisteredNode>>,
     ) -> bool {
+        self.probe_node_udp_domains(node_id, timeout, registration, None)
+            .await
+    }
+
+    pub(super) async fn probe_node_udp_domains(
+        &self,
+        node_id: Uuid,
+        timeout: Duration,
+        registration: Option<Arc<RegisteredNode>>,
+        only: Option<ProbeDomain>,
+    ) -> bool {
         let Ok(permit) = self.acquire_health_probe() else {
             return false;
         };
@@ -886,7 +897,11 @@ impl AliveDialerSet {
             .probe_udp(node_id, timeout, permit.cancellation())
             .await;
         for observation in outcome.observations.into_iter().flatten() {
-            self.record_health_observation(node_id, registration.as_ref(), observation);
+            if only.is_none_or(|domain| {
+                (observation.purpose == HealthPurpose::Dns) == (domain == ProbeDomain::DnsUdp)
+            }) {
+                self.record_health_observation(node_id, registration.as_ref(), observation);
+            }
         }
         let measured = |result: Option<anyhow::Result<Duration>>| {
             result.filter(|result| {
@@ -895,7 +910,24 @@ impl AliveDialerSet {
                     .is_err_and(crate::proxy::is_packet_rejection)
             })
         };
-        match (measured(outcome.dns), measured(outcome.data_path)) {
+        let (dns, data) = (measured(outcome.dns), measured(outcome.data_path));
+        if let Some(domain) = only {
+            let sample = if domain == ProbeDomain::DnsUdp {
+                dns
+            } else {
+                match dns {
+                    success @ Some(Ok(_)) => success,
+                    other => data.or(other),
+                }
+            };
+            let Some(sample) = sample else { return false };
+            let elapsed = sample.ok();
+            for ipver in IPVERS {
+                self.apply_probe_result(node_id, registration.as_ref(), domain, ipver, elapsed);
+            }
+            return elapsed.is_some();
+        }
+        match (dns, data) {
             (Some(Ok(elapsed)), _) => {
                 tracing::debug!(
                     "UDP health check succeeded for node '{}' ({}ms)",

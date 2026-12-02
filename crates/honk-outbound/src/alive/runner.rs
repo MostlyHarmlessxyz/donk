@@ -737,6 +737,45 @@ impl AliveDialerSet {
         self.spawn_health_check_loop_concurrent(interval, timeout, 10)
     }
 
+    async fn run_emergency_probe(&self, id: Uuid, work: EmergencyWork, timeout: Duration) {
+        let Ok(permit) = self.acquire_health_probe() else {
+            return;
+        };
+        let cancel = permit.cancellation();
+        let tcp = work.contains(EmergencyWork::TCP);
+        let dns = work.contains(EmergencyWork::DNS_UDP);
+        let data = work.contains(EmergencyWork::DATA_UDP);
+        if let Some(entry) = self.states.write().get_mut(&id) {
+            for (domain, scheduled) in [
+                (ProbeDomain::Tcp, tcp),
+                (ProbeDomain::DnsUdp, dns),
+                (ProbeDomain::DataUdp, data),
+            ] {
+                if scheduled {
+                    for ipver in [IpVersion::V4, IpVersion::V6] {
+                        entry[alive_index(domain, ipver)].cooldown_until = Instant::now();
+                    }
+                }
+            }
+        }
+        if tcp {
+            self.probe_node(id, timeout).await;
+        }
+        if dns || data {
+            let registration = self.registered.read().nodes.get(&id).cloned();
+            let only = match (dns, data) {
+                (true, false) => Some(ProbeDomain::DnsUdp),
+                (false, true) => Some(ProbeDomain::DataUdp),
+                _ => None,
+            };
+            self.probe_node_udp_domains(id, timeout, registration, only)
+                .await;
+        }
+        if work.contains(EmergencyWork::CUSTOM_URLS) {
+            self.probe_triggered_custom_urls(id, timeout, &cancel).await;
+        }
+    }
+
     /// Spawn periodic, recovery, and emergency probes through bounded worker
     /// pools. Triggered work is node-deduplicated; full periodic cycles and
     /// dead-node recovery checks remain independently scheduled.
@@ -807,29 +846,13 @@ impl AliveDialerSet {
                     }
                     _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
                     node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
-                        if let Some(id) = node {
-                            {
-                                let mut states = this.states.write();
-                                // The emergency probe runs TCP only; UDP
-                                // backoff stays with the UDP domains.
-                                if let Some(entry) = states.get_mut(&id) {
-                                    for ipver in [IpVersion::V4, IpVersion::V6] {
-                                        entry[alive_index(ProbeDomain::Tcp, ipver)]
-                                            .cooldown_until = Instant::now();
-                                    }
-                                }
-                            }
+                        if let Some(id) = node
+                            && let Some((owner, work)) = this.take_emergency_work(id)
+                        {
                             let this = Arc::clone(&this);
                             emergency_workers.spawn(async move {
-                                if let Ok(permit) = this.acquire_health_probe() {
-                                    let cancel = permit.cancellation();
-                                    this.probe_node(id, timeout).await;
-                                    if this.take_trigger_custom_urls(id) {
-                                        this.probe_triggered_custom_urls(id, timeout, &cancel)
-                                            .await;
-                                    }
-                                }
-                                this.finish_trigger_probe(id);
+                                this.run_emergency_probe(id, work, timeout).await;
+                                this.complete_emergency_work(id, &owner);
                             });
                         }
                     }

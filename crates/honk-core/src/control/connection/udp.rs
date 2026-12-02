@@ -566,7 +566,7 @@ impl ControlPlaneHandle {
                 "No available candidate nodes for UDP outbound '{}' ({})",
                 outbound_name, client_addr
             );
-            self.probe_unavailable_group(&outbound_name);
+            self.probe_unavailable_group(&outbound_name, ProbeDomain::DataUdp);
             outbound_tracker.increment_errors();
             if let Some(terminal) = &native_terminal {
                 terminal.outcome(UdpTerminal::NoAvailableCandidate);

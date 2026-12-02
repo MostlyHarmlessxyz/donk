@@ -4449,3 +4449,64 @@ async fn eager_assertion_group_probes_at_startup_reload_recovery_and_network_cha
     set.shutdown_health_checks().await.unwrap();
     loop_task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn dns_udp_emergency_probes_without_touching_tcp_or_data_cooldowns() {
+    let set = Arc::new(AliveDialerSet::new());
+    let node = id(615);
+    set.register_node(node, "dns-udp".into(), Some("127.0.0.1:1".into()));
+    set.register_idle_group("idle", &[node], Some(Duration::from_secs(3600)));
+    set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(11))));
+    let tcp_calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&tcp_calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let cooldown = Instant::now() + Duration::from_secs(300);
+    for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
+        for family in [IpVersion::V4, IpVersion::V6] {
+            set.states.write().get_mut(&node).unwrap()[alive_index(domain, family)]
+                .cooldown_until = cooldown;
+        }
+    }
+
+    let owner = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        1,
+    );
+    set.notify_check_dns_udp(node);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while set.trigger_pending.lock().contains_key(&node) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    set.shutdown_health_checks().await.unwrap();
+    owner.await.unwrap();
+
+    assert_eq!(
+        set.get_last_latency(node, ProbeDomain::DnsUdp, IpVersion::V4),
+        Some(Duration::from_millis(11))
+    );
+    assert!(tcp_calls.lock().is_empty());
+    assert_eq!(
+        set.get_last_latency(node, ProbeDomain::DataUdp, IpVersion::V4),
+        None
+    );
+    for family in [IpVersion::V4, IpVersion::V6] {
+        assert!(set.should_probe(node, ProbeDomain::DnsUdp, family));
+        for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp] {
+            assert_eq!(
+                set.read_state(node, alive_index(domain, family))
+                    .cooldown_until,
+                cooldown
+            );
+        }
+    }
+}
