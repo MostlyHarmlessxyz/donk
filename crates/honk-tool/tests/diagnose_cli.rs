@@ -135,3 +135,16 @@ async fn failed_checks_print_summary_and_exit_one() {
             .contains(&format!("{count} issue(s) found"))
     );
 }
+
+#[test]
+fn donk_tool_binary_reports_branded_version() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_donk-tool"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("donk-tool {}\n", honk_core::VERSION)
+    );
+}

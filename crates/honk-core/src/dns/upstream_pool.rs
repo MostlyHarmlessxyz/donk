@@ -1,6 +1,8 @@
 //! Per-upstream DNS query management with connection reuse.
 
 mod admission {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
@@ -19,6 +21,7 @@ mod admission {
 
     pub(super) struct AdmissionGate {
         state: Mutex<AdmissionState>,
+        open: AtomicBool,
         changed: Notify,
     }
 
@@ -39,8 +42,13 @@ mod admission {
                     in_flight: 0,
                     close_owner: false,
                 }),
+                open: AtomicBool::new(true),
                 changed: Notify::new(),
             }
+        }
+
+        pub(super) fn is_open(&self) -> bool {
+            self.open.load(Ordering::Acquire)
         }
 
         pub(super) fn admit(&self) -> Option<AdmissionPermit<'_>> {
@@ -62,6 +70,7 @@ mod admission {
                     match state.phase {
                         PoolState::Open => {
                             state.phase = PoolState::Closing;
+                            self.open.store(false, Ordering::Release);
                             state.close_owner = true;
                             return Some(ClosePermit::new(self));
                         }
@@ -143,225 +152,19 @@ mod admission {
         }
     }
 }
+mod addr_cache;
 mod entries {
     use super::MAX_UDP_SHARDS;
     use std::collections::HashMap;
-    use std::future::Future;
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use honk_config::dns::{DnsStrategy, DnsUpstream};
-    use honk_outbound::SharedError;
 
+    use super::addr_cache::UpstreamAddrCache;
     use super::transports::TransportSlots;
     use crate::dns::endpoint::DnsEndpoint;
     use crate::dns::transport::UdpPool;
-
-    const BOOTSTRAP_POSITIVE_TTL: Duration = Duration::from_secs(60);
-    const BOOTSTRAP_NEGATIVE_TTL: Duration = Duration::from_secs(1);
-
-    enum CachedBootstrap {
-        Empty,
-        Positive {
-            addresses: Arc<[SocketAddr]>,
-            expires_at: tokio::time::Instant,
-        },
-        Negative {
-            error: SharedError,
-            retry_after: tokio::time::Instant,
-        },
-    }
-
-    struct TransientBootstrapFailure {
-        generation: u64,
-        error: SharedError,
-    }
-
-    struct BootstrapState {
-        cached: CachedBootstrap,
-        resolving: Option<u64>,
-        generation: u64,
-        last_failure: Option<TransientBootstrapFailure>,
-    }
-
-    pub(super) struct BootstrapCache {
-        state: parking_lot::Mutex<BootstrapState>,
-        changed: tokio::sync::Notify,
-    }
-
-    struct BootstrapLeaderGuard<'a> {
-        cache: &'a BootstrapCache,
-        generation: u64,
-        armed: bool,
-    }
-
-    impl Drop for BootstrapLeaderGuard<'_> {
-        fn drop(&mut self) {
-            if !self.armed {
-                return;
-            }
-            let cleared = {
-                let mut state = self.cache.state.lock();
-                if state.resolving == Some(self.generation) {
-                    state.resolving = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if cleared {
-                self.cache.changed.notify_waiters();
-            }
-        }
-    }
-
-    impl Default for BootstrapCache {
-        fn default() -> Self {
-            Self {
-                state: parking_lot::Mutex::new(BootstrapState {
-                    cached: CachedBootstrap::Empty,
-                    resolving: None,
-                    generation: 0,
-                    last_failure: None,
-                }),
-                changed: tokio::sync::Notify::new(),
-            }
-        }
-    }
-
-    impl BootstrapCache {
-        pub(super) fn lookup_live(&self) -> Option<anyhow::Result<Vec<SocketAddr>>> {
-            let now = tokio::time::Instant::now();
-            let state = self.state.lock();
-            match &state.cached {
-                CachedBootstrap::Positive {
-                    addresses,
-                    expires_at,
-                } if now < *expires_at => Some(Ok(addresses.to_vec())),
-                CachedBootstrap::Negative { error, retry_after } if now < *retry_after => {
-                    Some(Err(anyhow::Error::new(error.clone())))
-                }
-                _ => None,
-            }
-        }
-
-        pub(super) async fn resolve_or_coalesce<W, F, Fut>(
-            &self,
-            host: &str,
-            wait_deadline: tokio::time::Instant,
-            resolve: F,
-        ) -> (anyhow::Result<Vec<SocketAddr>>, Option<W>)
-        where
-            F: FnOnce() -> Fut,
-            Fut: Future<Output = (anyhow::Result<Vec<SocketAddr>>, Option<W>)>,
-        {
-            let mut resolve = Some(resolve);
-            let mut waited_generation = None;
-            loop {
-                let notified = self.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let leader_generation = {
-                    let mut state = self.state.lock();
-                    if let Some(generation) = waited_generation
-                        && let Some(failure) = &state.last_failure
-                        && failure.generation == generation
-                    {
-                        return (Err(anyhow::Error::new(failure.error.clone())), None);
-                    }
-                    let now = tokio::time::Instant::now();
-                    match &state.cached {
-                        CachedBootstrap::Positive {
-                            addresses,
-                            expires_at,
-                        } if now < *expires_at => return (Ok(addresses.to_vec()), None),
-                        CachedBootstrap::Negative { error, retry_after } if now < *retry_after => {
-                            return (Err(anyhow::Error::new(error.clone())), None);
-                        }
-                        _ => {}
-                    }
-                    if let Some(generation) = state.resolving {
-                        waited_generation = Some(generation);
-                        None
-                    } else {
-                        state.generation = state.generation.wrapping_add(1);
-                        let generation = state.generation;
-                        state.resolving = Some(generation);
-                        Some(generation)
-                    }
-                };
-
-                let Some(generation) = leader_generation else {
-                    if tokio::time::timeout_at(wait_deadline, notified)
-                        .await
-                        .is_err()
-                    {
-                        return (
-                            Err(anyhow::anyhow!("bootstrap resolve '{host}' timed out")),
-                            None,
-                        );
-                    }
-                    continue;
-                };
-
-                let mut guard = BootstrapLeaderGuard {
-                    cache: self,
-                    generation,
-                    armed: true,
-                };
-                let Some(run) = resolve.take() else {
-                    return (
-                        Err(anyhow::anyhow!(
-                            "bootstrap resolve '{host}' leader retried without initializer"
-                        )),
-                        None,
-                    );
-                };
-                let (result, witness) = run().await;
-                let outcome = match result {
-                    Ok(addresses) => {
-                        let shared: Arc<[SocketAddr]> = Arc::from(addresses.as_slice());
-                        {
-                            let mut state = self.state.lock();
-                            state.resolving = None;
-                            state.last_failure = None;
-                            state.cached = CachedBootstrap::Positive {
-                                addresses: shared,
-                                expires_at: tokio::time::Instant::now() + BOOTSTRAP_POSITIVE_TTL,
-                            };
-                        }
-                        guard.armed = false;
-                        self.changed.notify_waiters();
-                        Ok(addresses)
-                    }
-                    Err(error) => {
-                        let is_rejection = honk_outbound::proxy::is_packet_rejection(&error);
-                        let shared = SharedError::fanout(error);
-                        {
-                            let mut state = self.state.lock();
-                            state.resolving = None;
-                            state.last_failure = Some(TransientBootstrapFailure {
-                                generation,
-                                error: shared.clone(),
-                            });
-                            if !is_rejection {
-                                state.cached = CachedBootstrap::Negative {
-                                    error: shared.clone(),
-                                    retry_after: tokio::time::Instant::now()
-                                        + BOOTSTRAP_NEGATIVE_TTL,
-                                };
-                            }
-                        }
-                        guard.armed = false;
-                        self.changed.notify_waiters();
-                        Err(anyhow::Error::new(shared))
-                    }
-                };
-                return (outcome, witness);
-            }
-        }
-    }
 
     pub(super) struct UdpFamily {
         pub(super) address: SocketAddr,
@@ -371,39 +174,162 @@ mod entries {
     #[derive(Default)]
     pub(super) struct UdpState {
         pub(super) current: Option<SocketAddr>,
+        current_epoch: u64,
+        invalidation_epoch: u64,
         pub(super) pools: [Option<UdpFamily>; 2],
     }
 
     impl UdpState {
-        pub(super) fn current_address(&self) -> Option<SocketAddr> {
+        pub(super) fn current_address(&self) -> Option<(SocketAddr, u64)> {
             let current = self.current?;
+            if self.current_epoch < self.invalidation_epoch {
+                return None;
+            }
             let family = usize::from(current.is_ipv6());
             self.pools[family]
                 .as_ref()
                 .filter(|pools| {
                     pools.address == current && pools.shards.iter().any(Option::is_some)
                 })
-                .map(|_| current)
+                .map(|_| (current, self.current_epoch))
         }
 
-        pub(super) fn mark_current(&mut self, address: SocketAddr) {
+        pub(super) fn mark_current(&mut self, address: SocketAddr, epoch: u64) {
+            if epoch < self.invalidation_epoch {
+                return;
+            }
             let family = usize::from(address.is_ipv6());
             if self.pools[family].as_ref().is_some_and(|pools| {
                 pools.address == address && pools.shards.iter().any(Option::is_some)
             }) {
                 self.current = Some(address);
+                self.current_epoch = epoch;
+            }
+        }
+
+        pub(super) fn clear_current(&mut self) {
+            self.current = None;
+        }
+
+        pub(super) fn clear_failed_current(
+            &mut self,
+            epoch: u64,
+            first: SocketAddr,
+            retry: SocketAddr,
+        ) {
+            if self.invalidation_epoch == epoch
+                && matches!(self.current, Some(current) if current == first || current == retry)
+            {
+                self.clear_current();
+            }
+        }
+
+        pub(super) fn invalidate(&mut self, epoch: u64) {
+            if epoch > self.invalidation_epoch {
+                self.invalidation_epoch = epoch;
+            }
+            if self.current_epoch < self.invalidation_epoch {
+                self.current = None;
             }
         }
     }
 
     pub(super) struct UpstreamEntry {
+        pub(super) name: String,
         pub(super) protocol: honk_config::types::DnsProtocol,
         pub(super) endpoint: DnsEndpoint,
         pub(super) outbound: Option<String>,
-        pub(super) bootstrap: BootstrapCache,
         pub(super) transports: parking_lot::Mutex<TransportSlots>,
         pub(super) udp: parking_lot::Mutex<UdpState>,
         pub(super) udp_creation: [tokio::sync::Mutex<()>; 2],
+        addr_cache: UpstreamAddrCache,
+    }
+
+    impl UpstreamEntry {
+        pub(super) fn try_hit_addr(
+            &self,
+            now: tokio::time::Instant,
+        ) -> Option<super::addr_cache::ResolvedCandidates> {
+            self.addr_cache.try_hit(now)
+        }
+
+        pub(super) async fn resolve_or_wait_addr<F, Fut, W>(
+            &self,
+            deadline: tokio::time::Instant,
+            is_open: impl Fn() -> bool,
+            resolve: F,
+        ) -> (
+            anyhow::Result<super::addr_cache::ResolvedCandidates>,
+            Option<W>,
+        )
+        where
+            F: FnMut(tokio::time::Instant) -> Fut,
+            Fut: std::future::Future<
+                    Output = (
+                        anyhow::Result<crate::dns::endpoint::ResolvedEndpointAddrs>,
+                        Option<W>,
+                    ),
+                >,
+        {
+            self.addr_cache
+                .resolve_or_wait(&self.name, &self.endpoint.host, deadline, is_open, resolve)
+                .await
+        }
+
+        pub(super) fn record_preferred(&self, address: SocketAddr) {
+            if !self.endpoint.is_domain() {
+                return;
+            }
+            self.addr_cache.record_preferred(address);
+        }
+
+        pub(super) fn mark_dirty_on_all_failed(
+            &self,
+            observed_generation: Option<u64>,
+            now: tokio::time::Instant,
+        ) {
+            if !self.endpoint.is_domain() {
+                return;
+            }
+            self.addr_cache
+                .mark_dirty_on_all_failed(observed_generation, now);
+        }
+
+        pub(super) fn invalidate_addr_cache(&self, now: tokio::time::Instant) {
+            if !self.endpoint.is_domain() {
+                return;
+            }
+            let epoch = self.addr_cache.invalidate(now);
+            // Fence and clear warm UDP affinity so the next datagram query re-resolves
+            // without closing live shards that can be reused if the IP holds.
+            self.udp.lock().invalidate(epoch);
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_addr_in_flight(&self) -> bool {
+            self.addr_cache.is_in_flight()
+        }
+
+        #[cfg(test)]
+        pub(super) fn addr_cache_timestamps(
+            &self,
+        ) -> Option<(
+            tokio::time::Instant,
+            tokio::time::Instant,
+            Option<tokio::time::Instant>,
+            Option<tokio::time::Instant>,
+        )> {
+            self.addr_cache.cache_timestamps()
+        }
+
+        #[cfg(test)]
+        pub(super) fn expire_addr_cache_for_test(
+            &self,
+            now: tokio::time::Instant,
+            retry_after: Option<tokio::time::Instant>,
+        ) {
+            self.addr_cache.expire_for_test(now, retry_after);
+        }
     }
 
     pub(super) fn build_entries(
@@ -430,18 +356,23 @@ mod entries {
             entries.insert(
                 upstream.name.clone(),
                 UpstreamEntry {
+                    name: upstream.name.clone(),
                     protocol: upstream.protocol,
                     endpoint,
                     outbound: upstream.outbound.clone(),
-                    bootstrap: BootstrapCache::default(),
                     transports: parking_lot::Mutex::default(),
                     udp: parking_lot::Mutex::new(UdpState::default()),
                     udp_creation: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+                    addr_cache: UpstreamAddrCache::default(),
                 },
             );
         }
         Ok(entries)
     }
+}
+
+pub(super) fn pool_closed_error() -> std::io::Error {
+    std::io::Error::other("DNS upstream pool is closed")
 }
 mod query;
 mod routing;
@@ -727,6 +658,13 @@ impl UpstreamPool {
                 self.transport_tasks_failed
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+        }
+    }
+
+    pub(crate) fn invalidate_upstream_addrs(&self) {
+        let now = tokio::time::Instant::now();
+        for entry in self.entries.values() {
+            entry.invalidate_addr_cache(now);
         }
     }
 

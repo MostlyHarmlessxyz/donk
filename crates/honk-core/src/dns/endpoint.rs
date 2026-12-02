@@ -6,6 +6,7 @@
 //! - `dns.google/dns-query`
 //! - `1.1.1.1:443/dns-query`
 
+use anyhow::Context as _;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -17,6 +18,12 @@ use super::transport::DnsSocketBudget;
 
 /// Default DoH / DoH3 request path (RFC 8484).
 pub const DEFAULT_DOH_PATH: &str = "/dns-query";
+const MAX_RESOLVED_UPSTREAM_ADDRS: usize = 32;
+
+pub(in crate::dns) struct ResolvedEndpointAddrs {
+    pub(in crate::dns) addresses: Vec<SocketAddr>,
+    pub(in crate::dns) min_ttl: Option<u32>,
+}
 
 pub(crate) trait EndpointBootstrap: std::fmt::Debug + Send + Sync {
     fn resolve<'a>(
@@ -34,6 +41,7 @@ pub struct DnsEndpoint {
     pub path: String,
     /// TLS/QUIC server name (SNI). Falls back to `host` when host is not an IP.
     pub sni: String,
+    literal_ip: Option<IpAddr>,
     bootstrap_resolver: Option<honk_outbound::bootstrap::BootstrapResolver>,
     resolved_addr: Option<SocketAddr>,
     strategy: DnsStrategy,
@@ -81,20 +89,18 @@ impl DnsEndpoint {
             _ => String::new(),
         };
 
-        let sni = if let Some(sni) = tls_server_name.map(str::trim).filter(|s| !s.is_empty()) {
-            sni.to_string()
-        } else if host.parse::<IpAddr>().is_ok() {
-            // IP literal — SNI still required by rustls; use the IP string.
-            host.clone()
-        } else {
-            host.clone()
-        };
+        let literal_ip = host.parse::<IpAddr>().ok();
+        let sni = tls_server_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| host.clone(), ToString::to_string);
 
         Ok(Self {
             host,
             port,
             path,
             sni,
+            literal_ip,
             bootstrap_resolver,
             resolved_addr: None,
             strategy,
@@ -106,8 +112,29 @@ impl DnsEndpoint {
         self
     }
 
-    pub(crate) fn is_literal_or_pinned(&self) -> bool {
-        self.resolved_addr.is_some() || self.host.parse::<IpAddr>().is_ok()
+    pub(in crate::dns) fn is_domain(&self) -> bool {
+        self.resolved_addr.is_none() && self.literal_ip.is_none()
+    }
+
+    pub(in crate::dns) fn try_resolve_static(&self) -> Option<anyhow::Result<SocketAddr>> {
+        if let Some(address) = self.resolved_addr {
+            return Some(Ok(address));
+        }
+        let ip = self.literal_ip?;
+        let allowed = match self.strategy {
+            DnsStrategy::Ipv4Only => ip.is_ipv4(),
+            DnsStrategy::Ipv6Only => ip.is_ipv6(),
+            DnsStrategy::PreferIpv4 | DnsStrategy::PreferIpv6 | DnsStrategy::Both => true,
+        };
+        if allowed {
+            Some(Ok(SocketAddr::new(ip, self.port)))
+        } else {
+            Some(Err(anyhow::anyhow!(
+                "bootstrap resolve '{}' returned no addresses allowed by {:?}",
+                self.host,
+                self.strategy
+            )))
+        }
     }
 
     /// Resolve host to every allowed candidate, preferred family first.
@@ -127,68 +154,105 @@ impl DnsEndpoint {
         budget: &DnsSocketBudget,
         deadline: Instant,
     ) -> anyhow::Result<Vec<SocketAddr>> {
-        if let Some(address) = self.resolved_addr {
-            return Ok(vec![address]);
+        self.resolve_records_budgeted(budget, deadline)
+            .await
+            .map(|resolved| resolved.addresses)
+    }
+
+    pub(in crate::dns) async fn resolve_records_budgeted(
+        &self,
+        budget: &DnsSocketBudget,
+        deadline: Instant,
+    ) -> anyhow::Result<ResolvedEndpointAddrs> {
+        if let Some(static_result) = self.try_resolve_static() {
+            return static_result.map(|address| ResolvedEndpointAddrs {
+                addresses: vec![address],
+                min_ttl: None,
+            });
         }
-        let ips = if let Ok(ip) = self.host.parse::<IpAddr>() {
-            vec![ip]
-        } else if let Some(bootstrap) = self.imported_bootstrap.get() {
-            match bootstrap.resolve(&self.host).await {
-                Ok(ips) if !ips.is_empty() => ips,
-                Ok(_) => match self.bootstrap_resolver {
-                    Some(resolver) => {
-                        resolve_configured_bootstrap(resolver, &self.host, budget, deadline).await?
-                    }
-                    None => {
-                        anyhow::bail!("bootstrap resolve '{}' returned no addresses", self.host)
-                    }
-                },
-                Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
+        if let Some(bootstrap) = self.imported_bootstrap.get() {
+            match tokio::time::timeout_at(deadline, bootstrap.resolve(&self.host)).await {
+                Ok(Ok(ips)) if !ips.is_empty() => {
+                    return Ok(ResolvedEndpointAddrs {
+                        addresses: self.filter_and_cap_ips(ips)?,
+                        min_ttl: None,
+                    });
+                }
+                Ok(Err(error))
+                    if honk_outbound::proxy::is_packet_rejection(&error)
+                        || self.bootstrap_resolver.is_none() =>
+                {
                     return Err(error);
                 }
-                Err(error) => match self.bootstrap_resolver {
-                    Some(resolver) => {
-                        resolve_configured_bootstrap(resolver, &self.host, budget, deadline).await?
-                    }
-                    None => return Err(error),
-                },
+                Ok(_) if self.bootstrap_resolver.is_none() => {
+                    anyhow::bail!("bootstrap resolve '{}' returned no addresses", self.host)
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("bootstrap resolve '{}'", self.host));
+                }
             }
-        } else {
-            let ips = honk_outbound::bootstrap::resolve_upstream_with_admission(
-                self.bootstrap_resolver,
-                &self.host,
-                deadline,
-                || async {
-                    budget
-                        .acquire_bootstrap_until(deadline)
-                        .await
-                        .map_err(|error| std::io::Error::other(error.into_boxed_dyn_error()))
-                },
-            )
-            .await
-            .map_err(|error| {
-                anyhow::Error::new(error).context(format!("bootstrap resolve '{}'", self.host))
-            })?;
-            if ips.is_empty() {
-                anyhow::bail!("bootstrap resolve '{}' returned no addresses", self.host);
-            }
-            ips
+        }
+        let (families, credits) = match self.strategy {
+            DnsStrategy::Ipv4Only => (honk_outbound::bootstrap::QueryFamilies::Ipv4Only, 1),
+            DnsStrategy::Ipv6Only => (honk_outbound::bootstrap::QueryFamilies::Ipv6Only, 1),
+            DnsStrategy::PreferIpv6 => (
+                honk_outbound::bootstrap::QueryFamilies::Both { prefer_v6: true },
+                2,
+            ),
+            DnsStrategy::PreferIpv4 | DnsStrategy::Both => (
+                honk_outbound::bootstrap::QueryFamilies::Both { prefer_v6: false },
+                2,
+            ),
         };
-        let (mut v4, mut v6): (Vec<_>, Vec<_>) = ips
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, self.port))
-            .partition(SocketAddr::is_ipv4);
-        let addresses = match &self.strategy {
-            DnsStrategy::PreferIpv6 => {
-                v6.extend(v4);
-                v6
+        let resolved = honk_outbound::bootstrap::resolve_records_with_admission(
+            self.bootstrap_resolver,
+            &self.host,
+            families,
+            deadline,
+            || async {
+                budget
+                    .acquire_bootstrap_credits_until(credits, deadline)
+                    .await
+                    .map_err(|error| std::io::Error::other(error.into_boxed_dyn_error()))
+            },
+        )
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!("bootstrap resolve '{}'", self.host))
+        })?;
+        if resolved.ips.is_empty() {
+            anyhow::bail!("bootstrap resolve '{}' returned no addresses", self.host);
+        }
+        let addresses = self.filter_and_cap_ips(resolved.ips)?;
+        Ok(ResolvedEndpointAddrs {
+            addresses,
+            min_ttl: resolved.min_ttl,
+        })
+    }
+
+    fn filter_and_cap_ips(&self, ips: Vec<IpAddr>) -> anyhow::Result<Vec<SocketAddr>> {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for ip in ips {
+            let address = SocketAddr::new(ip, self.port);
+            let target = if address.is_ipv4() { &mut v4 } else { &mut v6 };
+            if !target.contains(&address) {
+                target.push(address);
             }
-            DnsStrategy::Ipv4Only => v4,
-            DnsStrategy::Ipv6Only => v6,
-            DnsStrategy::PreferIpv4 | DnsStrategy::Both => {
-                v4.extend(v6);
+        }
+        let addresses = match self.strategy {
+            DnsStrategy::PreferIpv6 => cap_dual_stack(v6, v4),
+            DnsStrategy::Ipv4Only => {
+                v4.truncate(MAX_RESOLVED_UPSTREAM_ADDRS);
                 v4
             }
+            DnsStrategy::Ipv6Only => {
+                v6.truncate(MAX_RESOLVED_UPSTREAM_ADDRS);
+                v6
+            }
+            DnsStrategy::PreferIpv4 | DnsStrategy::Both => cap_dual_stack(v4, v6),
         };
         if addresses.is_empty() {
             anyhow::bail!(
@@ -201,23 +265,20 @@ impl DnsEndpoint {
     }
 }
 
-async fn resolve_configured_bootstrap(
-    resolver: honk_outbound::bootstrap::BootstrapResolver,
-    host: &str,
-    budget: &DnsSocketBudget,
-    deadline: Instant,
-) -> anyhow::Result<Vec<IpAddr>> {
-    let _permit = budget.acquire_bootstrap_until(deadline).await?;
-    let ips = tokio::time::timeout_at(deadline, resolver.query(host))
-        .await
-        .map_err(|_| anyhow::anyhow!("bootstrap resolve '{host}' timed out"))?
-        .map_err(|error| {
-            anyhow::Error::new(error).context(format!("bootstrap resolve '{host}'"))
-        })?;
-    if ips.is_empty() {
-        anyhow::bail!("bootstrap resolve '{host}' returned no addresses");
-    }
-    Ok(ips)
+/// Cap combined dual-stack candidates while preserving fallback records in the
+/// secondary family when the primary family alone fills the cap.
+fn cap_dual_stack(mut primary: Vec<SocketAddr>, mut secondary: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let secondary_reserve = secondary.len().min(MAX_RESOLVED_UPSTREAM_ADDRS / 2);
+    let primary_keep = primary
+        .len()
+        .min(MAX_RESOLVED_UPSTREAM_ADDRS - secondary_reserve);
+    let secondary_keep = secondary
+        .len()
+        .min(MAX_RESOLVED_UPSTREAM_ADDRS - primary_keep);
+    primary.truncate(primary_keep);
+    secondary.truncate(secondary_keep);
+    primary.extend(secondary);
+    primary
 }
 
 fn default_port(protocol: DnsProtocol) -> u16 {
@@ -340,6 +401,45 @@ mod tests {
         assert_eq!(ep.path, "/dns-query");
     }
 
+    #[derive(Debug)]
+    struct ImportedBootstrap(Option<IpAddr>);
+
+    impl EndpointBootstrap for ImportedBootstrap {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<Vec<IpAddr>>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(self.0.into_iter().collect()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_bootstrap_precedes_wire_resolver_and_empty_result_falls_back() {
+        let wire = spawn_bootstrap_server([192, 0, 2, 10], None, 1).await;
+        let resolver = honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{wire}"));
+        let imported: IpAddr = "198.51.100.1".parse().unwrap();
+        for (hit, expected) in [(Some(imported), imported), (None, [192, 0, 2, 10].into())] {
+            let endpoint = DnsEndpoint::parse_with_resolver(
+                "imported.test:853",
+                DnsProtocol::Tls,
+                None,
+                resolver,
+                DnsStrategy::Ipv4Only,
+            )
+            .unwrap();
+            endpoint
+                .imported_bootstrap
+                .set(std::sync::Arc::new(ImportedBootstrap(hit)))
+                .unwrap();
+            assert_eq!(
+                endpoint.resolve_addrs().await.unwrap(),
+                [SocketAddr::new(expected, 853)]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn resolve_addrs_uses_the_captured_bootstrap_resolver() {
         // Given
@@ -382,7 +482,7 @@ mod tests {
         let ipv6 = [
             0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
         ];
-        let server = spawn_bootstrap_server(ipv4, Some(ipv6), 8).await;
+        let server = spawn_bootstrap_server(ipv4, Some(ipv6), 6).await;
         let resolver =
             honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{server}")).unwrap();
 
@@ -603,6 +703,62 @@ mod tests {
                 .is_err(),
             "unadmitted or pre-resolved endpoints sent a bootstrap query"
         );
+    }
+
+    #[tokio::test]
+    async fn single_family_bootstrap_uses_one_credit_and_returns_ttl() {
+        let ipv4 = [192, 0, 2, 10];
+        let ipv6 = [
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ];
+        let server = spawn_bootstrap_server(ipv4, Some(ipv6), 2).await;
+        let resolver =
+            honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{server}")).unwrap();
+        let budget = DnsSocketBudget::new(1);
+        for (strategy, expected) in [
+            (DnsStrategy::Ipv4Only, SocketAddr::from((ipv4, 853))),
+            (DnsStrategy::Ipv6Only, SocketAddr::from((ipv6, 853))),
+        ] {
+            let ep = DnsEndpoint::parse_with_resolver(
+                "single.test:853",
+                DnsProtocol::Tls,
+                None,
+                Some(resolver),
+                strategy,
+            )
+            .unwrap();
+            let res = ep
+                .resolve_records_budgeted(&budget, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!((res.addresses, res.min_ttl), (vec![expected], Some(60)));
+            assert_eq!(budget.available_sockets(), 1);
+        }
+    }
+
+    #[test]
+    fn cap_dual_stack_preserves_secondary_fallback_when_primary_exceeds_half_cap() {
+        let v4 = |n| {
+            (1..=n)
+                .map(|i| SocketAddr::from(([192, 0, 2, i], 443)))
+                .collect::<Vec<_>>()
+        };
+        let v6 = |n| {
+            (1..=n)
+                .map(|i| {
+                    SocketAddr::from((
+                        [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i],
+                        443,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let (p, s) = (v4(28), v6(6));
+        let capped = cap_dual_stack(p.clone(), s.clone());
+        assert_eq!((&capped[..26], &capped[26..]), (&p[..26], &s[..6]));
+        let balanced = cap_dual_stack(p, v6(20));
+        assert_eq!(balanced.iter().filter(|a| a.is_ipv4()).count(), 16);
+        assert_eq!(balanced.iter().filter(|a| a.is_ipv6()).count(), 16);
     }
 
     async fn spawn_bootstrap_server(

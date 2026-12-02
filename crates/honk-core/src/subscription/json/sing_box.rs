@@ -8,6 +8,8 @@ use super::{
     NodeResult, NormalizedEntry, move_credential_strings, move_strings, put, take_optional_string,
 };
 
+mod ech;
+
 pub(super) fn normalize(value: Value) -> NodeResult {
     let Value::Mapping(mut source) = value else {
         return Err((None, "sing-box outbound must be an object"));
@@ -193,11 +195,10 @@ fn normalize_vmess(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &
         "multiplex",
         "sing-box VMess multiplex is unsupported",
     )?;
-    reject_enabled(
-        &mut source,
-        "udp_over_tcp",
-        "sing-box VMess UoT is unsupported",
-    )?;
+    if normalize_uot(&mut source, &mut proxy, NodeProtocol::VMess)? && proxy.contains_key("alterId")
+    {
+        return Err("unsupported legacy VMess alterId with udp-over-tcp");
+    }
     normalize_transport(&mut source, &mut proxy)?;
     normalize_tls(&mut source, &mut proxy)?;
     Ok(proxy)
@@ -209,7 +210,7 @@ fn normalize_vless(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &
     normalize_packet_network(&mut source, &mut proxy)?;
     let packet_encoding = source.remove("packet_encoding");
     let multiplex = normalize_vless_multiplex(&mut source, &mut proxy)?;
-    let uot = normalize_vless_uot(&mut source, &mut proxy)?;
+    let uot = normalize_uot(&mut source, &mut proxy, NodeProtocol::VLess)?;
     let packet_encoding = match packet_encoding {
         None | Some(Value::Null) if !multiplex && !uot => Some("xudp"),
         None | Some(Value::Null) => None,
@@ -429,33 +430,36 @@ fn normalize_vless_multiplex(
     Ok(true)
 }
 
-fn normalize_vless_uot(source: &mut Mapping, proxy: &mut Mapping) -> Result<bool, &'static str> {
+fn normalize_uot(
+    source: &mut Mapping,
+    proxy: &mut Mapping,
+    protocol: NodeProtocol,
+) -> Result<bool, &'static str> {
     let Some(value) = source.remove("udp_over_tcp") else {
         return Ok(false);
     };
-    let mut options = match value {
+    match value {
         Value::Bool(false) | Value::Null => return Ok(false),
-        Value::Bool(true) => Mapping::new(),
+        Value::Bool(true) => {}
         Value::Mapping(mut options) => {
             if !take_bool(&mut options, "enabled")?.unwrap_or(false) {
                 return Ok(false);
             }
-            options
+            if let Some(version) = options.remove("version")
+                && version.as_u64() != Some(2)
+            {
+                return Err("only sing-box UoT version 2 is supported");
+            }
+            if options
+                .values()
+                .any(|value| protocol == NodeProtocol::VMess || active(value))
+            {
+                return Err("unsupported sing-box UoT setting");
+            }
         }
-        _ => return Err("sing-box VLESS UoT settings must be boolean or an object"),
-    };
-    match options.remove("version") {
-        None => put(&mut options, "version", Value::Number(2.into())),
-        Some(version) if version.as_u64() == Some(2) => put(&mut options, "version", version),
-        Some(_) => return Err("only sing-box UoT version 2 is supported"),
+        _ => return Err("sing-box UoT settings must be boolean or an object"),
     }
-    reject_unknown_active(
-        &options,
-        &["version"],
-        "unsupported sing-box VLESS UoT setting",
-    )?;
-    put(&mut options, "enabled", Value::Bool(true));
-    put(proxy, "udp-over-tcp", Value::Mapping(options));
+    put(proxy, "udp-over-tcp", Value::Bool(true));
     Ok(true)
 }
 fn normalize_transport(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'static str> {
@@ -567,6 +571,7 @@ fn normalize_tls(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'stat
     let insecure = take_bool(&mut tls, "insecure")?.unwrap_or(false);
     let reality = tls.remove("reality");
     let alpn = tls.remove("alpn");
+    let ech = tls.remove("ech");
     if let Some(engine) = take_optional_string(&mut tls, "engine")?
         && !matches!(engine.as_str(), "" | "go")
     {
@@ -579,7 +584,8 @@ fn normalize_tls(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'stat
         && (server_name.is_some()
             || insecure
             || reality.as_ref().is_some_and(active)
-            || alpn.as_ref().is_some_and(active))
+            || alpn.as_ref().is_some_and(active)
+            || ech.as_ref().is_some_and(ech::active))
     {
         return Err("disabled sing-box TLS has active TLS-only settings");
     }
@@ -598,6 +604,9 @@ fn normalize_tls(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'stat
     if let Some(alpn) = alpn.filter(|value| !value.is_null()) {
         validate_alpn(&alpn)?;
         put(proxy, "alpn", alpn);
+    }
+    if enabled && let Some(ech) = ech {
+        ech::normalize(ech, proxy)?;
     }
     Ok(())
 }

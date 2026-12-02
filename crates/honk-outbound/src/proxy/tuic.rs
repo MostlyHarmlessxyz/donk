@@ -481,8 +481,8 @@ impl TuicHandler {
             keep_alive: Some(HEARTBEAT_INTERVAL),
             stream_receive_window: Some(tuic.init_stream_recv_window.unwrap_or(8 << 20)),
             conn_receive_window: Some(tuic.init_conn_recv_window.unwrap_or(8 << 20)),
+            disable_mtu_discovery: tuic.quic.disable_mtu_discovery,
             max_udp_payload_size: tuic.quic.mtu,
-            ..Default::default()
         };
         let config = crate::quic::client_config(node, &alpn, options).await?;
         Ok(Arc::new(TuicClient {
@@ -907,14 +907,10 @@ impl PacketTransport for TuicUdpTransport {
                 msg.data,
             );
             if let Some((data, peer)) = complete {
-                if data.len() > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TUIC packet exceeds buffer",
-                    ));
-                }
-                buf[..data.len()].copy_from_slice(&data);
-                return Ok((data.len(), peer));
+                let len = data.copy_to(buf).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "TUIC packet exceeds buffer")
+                })?;
+                return Ok((len, peer));
             }
         }
     }
