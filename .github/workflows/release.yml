@@ -269,7 +269,8 @@ jobs:
           set -euo pipefail
           name="$ARTIFACT_NAME"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/honk-core" "dist/$name/"
+          # Package and Docker consumers expect the honk-core archive member.
+          cp "target/${{ matrix.target }}/release/donk" "dist/$name/honk-core"
           cp LICENSE README.md "dist/$name/"
           # Both editions keep their own notices. Their GPL-3.0-only license must
           # match the top-level LICENSE; lean variants embed neither edition.

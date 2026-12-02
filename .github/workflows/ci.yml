@@ -366,7 +366,17 @@ jobs:
     name: cargo nextest (workspace)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
+      - name: Reclaim workspace test disk space
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h .
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read Rust toolchain
         id: toolchain
@@ -377,6 +387,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: rust-cache
         with:
+          key: workspace-test-compact
           cache-on-failure: true
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -648,7 +659,7 @@ jobs:
                   "value": os.stat(os.environ["HONK_CORE_BIN"]).st_size, "unit": "bytes", "available": True,
               }
           except OSError:
-              unavailable("binary_size", "bytes", "release honk-core is unavailable")
+              unavailable("binary_size", "bytes", "release donk is unavailable")
 
           try:
               rustc = subprocess.run(
@@ -1428,7 +1439,7 @@ jobs:
         run: |
           set -euo pipefail
           test_name=sub::tests::unavailable_vless_handler_refuses_before_target_resolution
-          test "$(cargo test -p honk-tool --no-default-features --bin honk-tool "$test_name" -- --exact --list --format terse)" = "$test_name: test"
+          test "$(cargo test -p honk-tool --no-default-features --bin donk-tool "$test_name" -- --exact --list --format terse)" = "$test_name: test"
           cargo test -p honk-tool --no-default-features
       - name: Write feature-set CI report
         if: always()
@@ -1547,8 +1558,8 @@ jobs:
         working-directory: target/x86_64-unknown-linux-musl/release
         run: |
           set -euo pipefail
-          ./honk-core --version
-          ./honk-tool --version
+          ./donk --version
+          ./donk-tool --version
       - name: Write musl CI report
         if: always()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
