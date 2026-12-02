@@ -1,12 +1,26 @@
 # RFR-3 冻结候选发布记录
 
-**生产构建通过，宿主机发布阻断。** 目标配置要求 MESL 启动零拉取。冻结版在隔离回环夹具中恢复订阅缓存后，模拟端点仍收到一次 HTTP GET。现网继续运行 `donk v0.1.0-beta.7-50-g1a6055af`。
+**冻结候选已在宿主机运行。五项在线验收中三项通过，一项诊断有失败项，一项待认证。PR #7 保持 Draft。**
 
-| 交付状态 | 2026-12-02 实测结果 |
+| 交付状态 | 2026-12-02 结果 |
 | --- | --- |
-| 已构建 | x86_64 Linux，两个 release 二进制均报告 `v0.1.0-beta.7-69-g1e2cb74f`。 |
-| 已部署 | 否。现网二进制、配置和 include 与切换前备份逐字节一致。 |
-| 已从目标环境验证 | 离线预检通过。候选运行时未上线，部署后的五项在线验收未执行。原服务仍为 `active`，启动时间和主 PID 与预检开始时一致。 |
+| 已构建 | 复用冻结 SHA `1e2cb74ffbe8bbc371a68f4d194f4a56b935e129` 的两个生产产物，重新核对完整 SHA-256。 |
+| 已部署 | 逐文件原子安装 `/usr/bin/donk`、`/usr/bin/donk-tool` 和主配置后重启服务。运行中进程的可执行文件摘要与冻结产物一致，版本为 `donk v0.1.0-beta.7-69-g1e2cb74f`。 |
+| 已从目标环境验证 | 服务与 MESL 缓存、国内外 DNS、双栈连通性及分流通过。Clash 诊断和 Native API 探测的限制见下表。 |
+
+## 宿主机在线验收
+
+| 验收项 | 目标机证据 |
+| --- | --- |
+| ① 服务与 MESL | `systemctl is-active honk-core.service` 返回 `active`，自动重启计数为 0。日志记录 MESL 恢复 172 个订阅节点，`MESL-US` 区域组解析出 14 个成员，与切换前相同。启动检查产生 1 条 MESL HTTP 403 刷新告警。随后只读比较 SQLite 中 MESL 的订阅体，与切换前快照逐字节一致。手动刷新次数为 0。 |
+| ② 控制面、数据面与代理组 | `sudo /usr/bin/donk-tool diagnose` 退出 1。进程、netns、veth、策略路由和五张 BPF 图共 9 项通过。唯一失败项是默认 Clash 端口 9090，切换前后均未监听。Native API 的发现接口可达。另行读取内核出站连通表，11 组的 TCP、DNS UDP、数据 UDP 各自的 IPv4 和 IPv6 标志均为可用（66/66）。控制面各组的降级原因仍待认证读取。 |
+| ③ DNS | 向 `127.0.0.1:10535` 查询百度、腾讯、Cloudflare 的 A 记录和 `ipv6.google.com` 的 AAAA 记录。四次均返回 `NOERROR`，答案数分别为 3、3、2、5，`SERVFAIL` 为 0。 |
+| ④ 主动探测与 reload | 发现接口报告密码模式且管理员已设置，匿名读取组清单返回 HTTP 401。缺少可用于新进程的授权会话，本轮尚未提交探测或执行 reload。两类延迟及 reload 前后的 `health_updated` 待测。 |
+| ⑤ 双栈与分流 | 禁用显式代理后，`curl -4` 访问百度、Cloudflare 及 `curl -6` 访问 Google 的 IPv6 站点均返回 HTTP 200。按实际目的地址、TCP 端口及本地源端口关联 eBPF 流表，三条流分别走 `direct`、代理组 10、代理组 5；对应配置路由分别为 `direct`、`Daily-iKuuu`、`AI-Google`。 |
+
+切换前核对了原版的两个二进制、主配置及 include，均与上一份备份一致。最新回滚目录为 `/var/backups/honk-rfr3-20261202T122125Z-9atmicng/`（root，0700）。新的 SQLite 在线 `.backup` 快照通过 `integrity_check`，五个备份文件均通过 SHA-256 清单复核。宿主机连通且 MESL 缓存完整，未触发回滚。
+
+PR 转为 Ready 和清理暂存明文按本次放行要求待全部在线验收通过后执行。暂存目录仍为 root 专用 0700，文件均为 0600。
 
 ## 版本与产物
 
@@ -25,7 +39,7 @@ cargo build --release -p honk-core -p honk-tool --features "honk-core/ebpf,honk-
 | `donk` | `c67e5368e8021de61541e7f1481adb837dd201aaf24ee0cb52c119ad5b36d28d` |
 | `donk-tool` | `fccda4254cea4f52eb17bf6bf5a7a2f178370645abdea65022d8ae793298ef89` |
 
-## 宿主机备份与预检
+## 首轮备份与离线预检
 
 已核对 `sudo -n` 的读写及服务重启权限。root 专用备份目录为 `/var/backups/honk-rfr3-20261202T114956Z-cVqaHB/`，含两个二进制、主配置、原 include、SQLite 在线 `.backup` 快照和校验清单。快照 `PRAGMA integrity_check` 返回 `ok`，含两个非空订阅缓存体。该快照取自预检时刻。
 
@@ -46,10 +60,6 @@ cargo build --release -p honk-core -p honk-tool --features "honk-core/ebpf,honk-
 | IPv6 链路本地、ULA | direct | 新增首条规则，含 `fe80::/10`、`fc00::/7` |
 | 公网 IPv4、IPv6 | Daily-iKuuu | fallback |
 
-## 启动复现与上线条件
+## 启动检查裁决
 
-夹具使用只有回环接口的网络命名空间、mock eBPF、私有 SQLite 库和合成订阅。首次启动收到 1 次 GET 并写入缓存。第二次启动使用同一数据库，日志出现 `Restored subscription`，端点又收到 1 次 GET。冻结产物和现网版本在该夹具中结果相同。两次试验均未使用真实订阅或凭据。
-
-冻结实现先为各启用订阅排队，再恢复缓存。零间隔关闭后续定时刷新，首次拉取仍会执行。解除上线阻断的验收条件是同一夹具第二次启动成功恢复缓存节点，端点收到 **0 次 GET**。[启动调度](https://github.com/MostlyHarmlessxyz/donk/blob/1e2cb74ffbe8bbc371a68f4d194f4a56b935e129/crates/honk-core/src/subscription/supervisor.rs#L1065-L1077) · [缓存恢复与首轮拉取](https://github.com/MostlyHarmlessxyz/donk/blob/1e2cb74ffbe8bbc371a68f4d194f4a56b935e129/crates/honk-core/src/subscription/supervisor/startup.rs#L75-L101)
-
-候选的服务状态、组降级诊断、国内外 DNS、认证 warm 探测的延迟与健康回写、双栈联网及分流均待部署后实测。此前 4,956 项测试通过是独立 QA 的结果。本轮未重跑 workspace 全套测试或 eBPF VM 门禁。
+隔离回环夹具和本次真实启动均观察到零刷新间隔下的一次启动检查。AGY Lead 已放行这次检查。上线验收要求在预期 403 后保留缓存，并禁止手动循环刷新。独立 QA 在该 SHA 上的全特性 workspace 联跑有 4,956 项通过。本轮复用了已验产物，执行了上述宿主机在线检查。
