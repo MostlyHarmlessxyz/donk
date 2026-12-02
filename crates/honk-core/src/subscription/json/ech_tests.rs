@@ -301,7 +301,7 @@ fn sing_box_tls_ech_rejects_invalid_pem_paths_and_settings_without_poisoning_sib
 
     assert!(matches!(
         sing_box::normalize(json(&rejected[0].to_string())),
-        Err("disabled sing-box TLS has active TLS-only settings")
+        Err((_, "disabled sing-box TLS has active TLS-only settings"))
     ));
     let config_path_with_bad_config = trojan_with_ech(
         "config-path-first",
@@ -313,6 +313,6 @@ fn sing_box_tls_ech_rejects_invalid_pem_paths_and_settings_without_poisoning_sib
     );
     assert!(matches!(
         sing_box::normalize(json(&config_path_with_bad_config.to_string())),
-        Err("unsupported sing-box ECH config_path")
+        Err((_, "unsupported sing-box ECH config_path"))
     ));
 }
