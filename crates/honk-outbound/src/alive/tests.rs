@@ -4371,13 +4371,12 @@ async fn eager_assertion_group_probes_at_startup_reload_recovery_and_network_cha
         "idle plain check_url group must remain suspended"
     );
 
-    // Already-probed assertion group stays quiet on a NOOP wake check.
-    calls.lock().clear();
+    // Inspect the wake queue before yielding to the independent periodic timer.
+    assert!(set.pending_url_group_wakes.lock().is_empty());
     set.wake_unprobed_assertion_groups();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
-        calls.lock().is_empty(),
-        "wake_unprobed_assertion_groups must not re-probe when all members already have state"
+        set.pending_url_group_wakes.lock().is_empty(),
+        "an assertion group with complete state needs no eager wake"
     );
 
     // Reload/refresh adding a new unprobed member wakes the idle assertion group immediately.
